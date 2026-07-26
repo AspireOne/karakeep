@@ -101,6 +101,12 @@ const allEnv = z.object({
   BROWSER_WEBSOCKET_URL: z.string().optional(),
   BROWSER_CONNECT_ONDEMAND: stringBool("false"),
   BROWSER_COOKIE_PATH: z.string().optional(),
+  BROWSERLESS_TOKEN: z.string().optional(),
+  BROWSERLESS_API_URL: z
+    .string()
+    .url()
+    .default("https://production-sfo.browserless.io"),
+  BROWSERLESS_PROXY: z.enum(["residential", "datacenter"]).optional(),
   CRAWLER_JOB_TIMEOUT_SEC: z.coerce.number().default(60),
   CRAWLER_NAVIGATE_TIMEOUT_SEC: z.coerce.number().default(30),
   CRAWLER_NUM_WORKERS: z.coerce.number().default(1),
@@ -356,6 +362,9 @@ const serverConfigSchema = allEnv.transform((val, ctx) => {
       browserWebSocketUrl: val.BROWSER_WEBSOCKET_URL,
       browserConnectOnDemand: val.BROWSER_CONNECT_ONDEMAND,
       browserCookiePath: val.BROWSER_COOKIE_PATH,
+      browserlessToken: val.BROWSERLESS_TOKEN,
+      browserlessApiUrl: val.BROWSERLESS_API_URL.replace(/\/+$/, ""),
+      browserlessProxy: val.BROWSERLESS_PROXY,
       jobTimeoutSec: val.CRAWLER_JOB_TIMEOUT_SEC,
       navigateTimeoutSec: val.CRAWLER_NAVIGATE_TIMEOUT_SEC,
       downloadBannerImage: val.CRAWLER_DOWNLOAD_BANNER_IMAGE,

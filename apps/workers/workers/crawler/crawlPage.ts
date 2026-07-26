@@ -17,6 +17,7 @@ import {
   BrowserContextOptions,
   CDPSession,
   Page,
+  Response as PlaywrightResponse,
 } from "playwright";
 import { abortRace, abortRaceResolve, raceWith, timeoutRace } from "utils";
 
@@ -42,16 +43,27 @@ import {
   trackContext,
   untrackContext,
 } from "./browser";
-import { truncateUrl } from "./utils";
+import {
+  captureBrowserlessAssets,
+  isCloudflareChallenge,
+  requestBrowserlessUnblock,
+  sanitizeBrowserlessError,
+  shouldAttemptBrowserlessFallback,
+} from "./browserless";
+import { isLikelyChallengePage } from "../utils/metadataResolver";
+import { shouldRetryCrawlStatusCode, truncateUrl } from "./utils";
 
 const tracer = getTracer("@karakeep/workers");
 
 export interface CrawlPageResult {
+  cloudflareChallenge: boolean;
   htmlContent: string;
   screenshot: Buffer | undefined;
   pdf: Buffer | undefined;
   statusCode: number;
   url: string;
+  source: "browser" | "browserless" | "http";
+  responseHeaders: Record<string, string>;
 }
 
 function getHeaderValue(
@@ -61,7 +73,7 @@ function getHeaderValue(
   return headers?.find((header) => header.name.toLowerCase() === name)?.value;
 }
 
-async function browserlessCrawlPage(
+async function plainHttpCrawlPage(
   jobId: string,
   url: string,
   abortSignal: AbortSignal,
@@ -69,7 +81,7 @@ async function browserlessCrawlPage(
 ): Promise<CrawlPageResult> {
   return await withSpan(
     tracer,
-    "crawlerWorker.browserlessCrawlPage",
+    "crawlerWorker.plainHttpCrawlPage",
     {
       attributes: {
         "bookmark.url": url,
@@ -79,7 +91,7 @@ async function browserlessCrawlPage(
     },
     async () => {
       logger.info(
-        `[Crawler][${jobId}] Running in browserless mode. Will do a plain http request to "${truncateUrl(url)}". Screenshots will be disabled.`,
+        `[Crawler][${jobId}] No browser render is available. Will do a plain HTTP request to "${truncateUrl(url)}". Screenshots will be disabled.`,
       );
       const response = await fetchWithProxy(
         url,
@@ -91,12 +103,20 @@ async function browserlessCrawlPage(
       logger.info(
         `[Crawler][${jobId}] Successfully fetched the content of "${truncateUrl(url)}". Status: ${response.status}, Size: ${response.size}`,
       );
+      const htmlContent = await response.text();
+      const responseHeaders = Object.fromEntries(response.headers.entries());
       return {
-        htmlContent: await response.text(),
+        cloudflareChallenge: isCloudflareChallenge({
+          htmlContent,
+          responseHeaders,
+        }),
+        htmlContent,
         statusCode: response.status,
         screenshot: undefined,
         pdf: undefined,
         url: response.url,
+        source: "http",
+        responseHeaders,
       };
     },
   );
@@ -556,16 +576,33 @@ async function closePageAndContext(
   );
 }
 
-export async function crawlPage(
+async function resolveBrowserCrawlingEnabled(
+  jobId: string,
+  userId: string,
+  override?: boolean,
+): Promise<boolean | null> {
+  if (override !== undefined) {
+    return override;
+  }
+  const userData = await db.query.users.findFirst({
+    where: eq(users.id, userId),
+    columns: { browserCrawlingEnabled: true },
+  });
+  if (!userData) {
+    logger.error(`[Crawler][${jobId}] User ${userId} not found`);
+    throw new Error(`User ${userId} not found`);
+  }
+  return userData.browserCrawlingEnabled;
+}
+
+async function crawlPagePrimary(
   jobId: string,
   url: string,
   userId: string,
   forceStorePdf: boolean,
   abortSignal: AbortSignal,
   runProxy: RunProxyConfig,
-  // When set, skips the per-user browserCrawlingEnabled DB lookup and uses this
-  // value instead. Used by the adhoc crawl CLI, which has no user row.
-  browserCrawlingEnabledOverride?: boolean,
+  browserCrawlingEnabled: boolean | null,
 ): Promise<CrawlPageResult> {
   return await withSpan(
     tracer,
@@ -580,23 +617,8 @@ export async function crawlPage(
       },
     },
     async () => {
-      let browserCrawlingEnabled: boolean | null;
-      if (browserCrawlingEnabledOverride !== undefined) {
-        browserCrawlingEnabled = browserCrawlingEnabledOverride;
-      } else {
-        const userData = await db.query.users.findFirst({
-          where: eq(users.id, userId),
-          columns: { browserCrawlingEnabled: true },
-        });
-        if (!userData) {
-          logger.error(`[Crawler][${jobId}] User ${userId} not found`);
-          throw new Error(`User ${userId} not found`);
-        }
-        browserCrawlingEnabled = userData.browserCrawlingEnabled;
-      }
-
       if (browserCrawlingEnabled !== null && !browserCrawlingEnabled) {
-        return browserlessCrawlPage(jobId, url, abortSignal, runProxy);
+        return plainHttpCrawlPage(jobId, url, abortSignal, runProxy);
       }
 
       const browser = await withSpan(
@@ -615,7 +637,7 @@ export async function crawlPage(
         },
       );
       if (!browser) {
-        return browserlessCrawlPage(jobId, url, abortSignal, runProxy);
+        return plainHttpCrawlPage(jobId, url, abortSignal, runProxy);
       }
 
       const proxyConfig = getPlaywrightProxyConfig(runProxy);
@@ -677,7 +699,17 @@ export async function crawlPage(
         }
         const targetUrl = navigationValidation.url.toString();
         logger.info(`[Crawler][${jobId}] Navigating to "${targetUrl}"`);
-        const response = await withSpan(
+        let latestMainFrameResponse: PlaywrightResponse | undefined;
+        activePage.on("response", (nextResponse) => {
+          const request = nextResponse.request();
+          if (
+            request.isNavigationRequest() &&
+            request.frame() === activePage.mainFrame()
+          ) {
+            latestMainFrameResponse = nextResponse;
+          }
+        });
+        const initialResponse = await withSpan(
           tracer,
           "crawlerWorker.crawlPage.navigate",
           {
@@ -697,7 +729,7 @@ export async function crawlPage(
             ),
         );
         setSpanAttributes({
-          "crawler.statusCode": response?.status() ?? 0,
+          "crawler.statusCode": initialResponse?.status() ?? 0,
         });
 
         logger.info(
@@ -738,17 +770,208 @@ export async function crawlPage(
           forceStorePdf,
           abortSignal,
         );
+        const finalResponse = latestMainFrameResponse ?? initialResponse;
+        const responseHeaders = finalResponse?.headers() ?? {};
+        setSpanAttributes({
+          "crawler.statusCode": finalResponse?.status() ?? 0,
+        });
 
         return {
+          cloudflareChallenge: isCloudflareChallenge({
+            htmlContent,
+            responseHeaders,
+          }),
           htmlContent,
-          statusCode: response?.status() ?? 0,
+          statusCode: finalResponse?.status() ?? 0,
           screenshot,
           pdf,
           url: activePage.url(),
+          source: "browser",
+          responseHeaders,
         };
       } finally {
         await closePageAndContext(page, context, browser, jobId);
       }
     },
   );
+}
+
+export async function crawlPage(
+  jobId: string,
+  url: string,
+  userId: string,
+  forceStorePdf: boolean,
+  abortSignal: AbortSignal,
+  runProxy: RunProxyConfig,
+  browserCrawlingEnabledOverride?: boolean,
+  allowBrowserlessFallback = true,
+  cloudflareChallengeHint = false,
+): Promise<CrawlPageResult> {
+  const browserCrawlingEnabled = await resolveBrowserCrawlingEnabled(
+    jobId,
+    userId,
+    browserCrawlingEnabledOverride,
+  );
+  let primaryResult: CrawlPageResult | undefined;
+  let primaryError: unknown;
+  try {
+    primaryResult = await crawlPagePrimary(
+      jobId,
+      url,
+      userId,
+      forceStorePdf,
+      abortSignal,
+      runProxy,
+      browserCrawlingEnabled,
+    );
+    setSpanAttributes({
+      "crawler.fetchSource": primaryResult.source,
+    });
+  } catch (error) {
+    abortSignal.throwIfAborted();
+    primaryError = error;
+  }
+
+  const token = serverConfig.crawler.browserlessToken;
+  const shouldUseBrowserless = shouldAttemptBrowserlessFallback({
+    allowFallback: allowBrowserlessFallback,
+    browserCrawlingEnabled,
+    cloudflareChallengeHint,
+    primaryChallengeDetected: primaryResult?.cloudflareChallenge ?? false,
+    primaryFailedOrRetryable:
+      primaryResult === undefined ||
+      shouldRetryCrawlStatusCode(primaryResult.statusCode),
+    tokenConfigured: !!token,
+  });
+  if (!shouldUseBrowserless || !token) {
+    if (primaryResult) {
+      return primaryResult;
+    }
+    throw primaryError ?? new Error("Primary crawl failed");
+  }
+
+  const publicTarget = await validateUrl(url, false, false);
+  if (!publicTarget.ok) {
+    logger.warn(
+      `[Crawler][${jobId}] Cloudflare challenge detected, but the target cannot be sent to Browserless: ${publicTarget.reason}`,
+    );
+    if (primaryResult) {
+      return primaryResult;
+    }
+    throw primaryError ?? new Error("Primary crawl failed");
+  }
+
+  logger.info(
+    `[Crawler][${jobId}] Cloudflare challenge detected. Trying the Browserless unblock fallback once.`,
+  );
+
+  try {
+    const capturePdf = serverConfig.crawler.storePdf || forceStorePdf;
+    const captureScreenshot = serverConfig.crawler.storeScreenshot;
+    const captureAssets = capturePdf || captureScreenshot;
+    const maxScreenshotBytes = serverConfig.maxAssetSizeMb * 1024 * 1024;
+    const unblocked = await requestBrowserlessUnblock(
+      publicTarget.url.toString(),
+      {
+        apiUrl: serverConfig.crawler.browserlessApiUrl,
+        token,
+        proxy: serverConfig.crawler.browserlessProxy,
+        keepBrowserSession: captureAssets,
+      },
+      abortSignal,
+    );
+    abortSignal.throwIfAborted();
+
+    if (unblocked.statusCode === undefined) {
+      throw new Error("Browserless did not report the target status code");
+    }
+    if (!unblocked.finalUrl) {
+      throw new Error("Browserless did not report the final target URL");
+    }
+    if (shouldRetryCrawlStatusCode(unblocked.statusCode)) {
+      throw new Error(
+        `Browserless target returned status ${unblocked.statusCode}`,
+      );
+    }
+    if (
+      isCloudflareChallenge({
+        htmlContent: unblocked.content,
+        responseHeaders: {},
+      }) ||
+      isLikelyChallengePage({ htmlContent: unblocked.content })
+    ) {
+      throw new Error("Browserless returned another challenge page");
+    }
+
+    const finalTarget = await validateUrl(unblocked.finalUrl, false, false);
+    if (!finalTarget.ok) {
+      throw new Error(
+        `Browserless returned a disallowed final URL: ${finalTarget.reason}`,
+      );
+    }
+
+    let screenshot: Buffer | undefined;
+    let pdf: Buffer | undefined;
+    if (captureAssets) {
+      if (unblocked.browserWSEndpoint) {
+        try {
+          const assets = await captureBrowserlessAssets(
+            unblocked.browserWSEndpoint,
+            token,
+            abortSignal,
+            {
+              capturePdf,
+              captureScreenshot,
+              fullPageScreenshot: serverConfig.crawler.fullPageScreenshot,
+              maxScreenshotBytes,
+              timeoutMs: serverConfig.crawler.screenshotTimeoutSec * 1000,
+            },
+          );
+          screenshot = assets.screenshot;
+          pdf = assets.pdf;
+          for (const error of assets.errors) {
+            logger.warn(
+              `[Crawler][${jobId}] Browserless unblocked the page, but an asset capture failed: ${error}`,
+            );
+          }
+        } catch (error) {
+          abortSignal.throwIfAborted();
+          logger.warn(
+            `[Crawler][${jobId}] Browserless unblocked the page, but asset capture failed: ${sanitizeBrowserlessError(error, token)}`,
+          );
+        }
+      } else {
+        logger.warn(
+          `[Crawler][${jobId}] Browserless unblocked the page, but did not return the requested live session for asset capture.`,
+        );
+      }
+    }
+
+    logger.info(
+      `[Crawler][${jobId}] Browserless successfully fetched "${truncateUrl(finalTarget.url.toString())}" (status ${unblocked.statusCode}, challenge solved: ${unblocked.solved}).`,
+    );
+    setSpanAttributes({
+      "crawler.fetchSource": "browserless",
+      "crawler.statusCode": unblocked.statusCode,
+    });
+    return {
+      cloudflareChallenge: false,
+      htmlContent: unblocked.content,
+      screenshot,
+      pdf,
+      statusCode: unblocked.statusCode,
+      url: finalTarget.url.toString(),
+      source: "browserless",
+      responseHeaders: {},
+    };
+  } catch (error) {
+    abortSignal.throwIfAborted();
+    logger.warn(
+      `[Crawler][${jobId}] Browserless fallback failed; keeping the original crawl result: ${sanitizeBrowserlessError(error, token)}`,
+    );
+    if (primaryResult) {
+      return primaryResult;
+    }
+    throw primaryError ?? new Error("Primary crawl failed");
+  }
 }

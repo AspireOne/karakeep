@@ -45,7 +45,14 @@ if (process.env.KARAKEEP_ADHOC_USE_REAL_DB !== "1") {
   mkdirSync(process.env.ASSETS_DIR, { recursive: true });
   // Don't leak a throwaway dir per run. Must be synchronous — "exit" handlers
   // can't await, so an async fs call here would never complete before exit.
-  process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
+  process.on("exit", () => {
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+    } catch {
+      // Windows can keep the transient SQLite file locked until the process
+      // has fully exited. The OS temp directory will clean it up later.
+    }
+  });
 }
 
 // Interstitial-only markers: strings that appear on an actual challenge/block
@@ -119,7 +126,8 @@ async function main() {
   }
 
   console.error(
-    `[adhoc] arm=${values.arm} browser=${serverConfig.crawler.browserWebUrl ?? "(browserless)"} ` +
+    `[adhoc] arm=${values.arm} browser=${serverConfig.crawler.browserWebUrl ?? "(plain-http)"} ` +
+      `browserlessFallback=${serverConfig.crawler.browserlessToken ? "on" : "off"} ` +
       `rebrowserFix=${process.env.REBROWSER_PATCHES_RUNTIME_FIX_MODE === "0" ? "off" : "on"} ` +
       `db=${process.env.KARAKEEP_ADHOC_USE_REAL_DB === "1" ? "REAL" : "scratch"}`,
   );
@@ -163,6 +171,7 @@ async function main() {
           finalUrl: res.url,
           rep,
           status: res.statusCode,
+          source: res.source,
           blocked,
           marker,
           htmlLen: res.htmlContent.length,
@@ -178,6 +187,7 @@ async function main() {
           finalUrl: null,
           rep,
           status: null,
+          source: null,
           blocked: null,
           marker: null,
           htmlLen: 0,

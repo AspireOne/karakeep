@@ -49,8 +49,9 @@ import {
   storeScreenshot,
 } from "./assetStorage";
 import { crawlPage } from "./crawlPage";
+import type { CrawlPageResult } from "./crawlPage";
 import { runParseSubprocess } from "./parseSubprocess";
-import { redactUrlCredentials, shouldRetryCrawlStatusCode } from "./utils";
+import { redactUrlCredentials, shouldRetryCrawlResult } from "./utils";
 
 const tracer = getTracer("@karakeep/workers");
 
@@ -158,6 +159,8 @@ export interface CrawlAndParseUrlArgs {
   archiveFullPage: boolean;
   forceStorePdf: boolean;
   numRetriesLeft: number;
+  allowBrowserlessFallback: boolean;
+  cloudflareChallengeHint: boolean;
   abortSignal: AbortSignal;
   runProxy: RunProxyConfig;
   probeMetadataPromise: Promise<ParseSubprocessOutput["metadata"] | null>;
@@ -181,6 +184,8 @@ export async function crawlAndParseUrl(
     archiveFullPage,
     forceStorePdf,
     numRetriesLeft,
+    allowBrowserlessFallback,
+    cloudflareChallengeHint,
     abortSignal,
     runProxy,
     probeMetadataPromise,
@@ -206,13 +211,9 @@ export async function crawlAndParseUrl(
       },
     },
     async () => {
-      let result: {
-        htmlContent: string;
-        screenshot: Buffer | undefined;
-        pdf: Buffer | undefined;
-        statusCode: number | null;
-        url: string;
-      };
+      let result:
+        | CrawlPageResult
+        | (Omit<CrawlPageResult, "source"> & { source: "archive" });
 
       if (precrawledArchiveAssetId) {
         logger.info(
@@ -223,11 +224,14 @@ export async function crawlAndParseUrl(
           assetId: precrawledArchiveAssetId,
         });
         result = {
+          cloudflareChallenge: false,
           htmlContent: asset.asset.toString(),
           screenshot: undefined,
           pdf: undefined,
           statusCode: 200,
           url,
+          source: "archive",
+          responseHeaders: {},
         };
       } else {
         result = await crawlPage(
@@ -237,17 +241,29 @@ export async function crawlAndParseUrl(
           forceStorePdf,
           abortSignal,
           runProxy,
+          undefined,
+          allowBrowserlessFallback,
+          cloudflareChallengeHint,
         );
       }
       abortSignal.throwIfAborted();
 
       const {
+        cloudflareChallenge,
         htmlContent,
         screenshot,
         pdf,
         statusCode,
         url: browserUrl,
+        source: fetchSource,
       } = result;
+
+      setSpanAttributes({
+        "crawler.fetchSource": fetchSource,
+      });
+      addLogFields<"crawlerWorker.run">({
+        "crawler.fetch_source": fetchSource,
+      });
 
       // Track status code in Prometheus
       if (statusCode !== null) {
@@ -262,14 +278,14 @@ export async function crawlAndParseUrl(
         "crawler.status_code": statusCode,
       });
 
-      if (shouldRetryCrawlStatusCode(statusCode)) {
+      if (shouldRetryCrawlResult(statusCode, cloudflareChallenge)) {
         if (numRetriesLeft > 0) {
           throw new Error(
-            `[Crawler][${jobId}] Received status code ${statusCode}. Will retry crawl. Retries left: ${numRetriesLeft}`,
+            `[Crawler][${jobId}] Crawl remained blocked (status ${statusCode}, Cloudflare challenge: ${cloudflareChallenge}). Will retry. Retries left: ${numRetriesLeft}`,
           );
         }
         logger.info(
-          `[Crawler][${jobId}] Received status code ${statusCode} on latest retry attempt. Proceeding without retry.`,
+          `[Crawler][${jobId}] Crawl remained blocked (status ${statusCode}, Cloudflare challenge: ${cloudflareChallenge}) on the final attempt. Proceeding with fallback metadata.`,
         );
       }
 
@@ -288,7 +304,7 @@ export async function crawlAndParseUrl(
       // both cases don't let that page's metadata override clean values from
       // the preflight probe.
       const renderBlocked =
-        shouldRetryCrawlStatusCode(statusCode) ||
+        shouldRetryCrawlResult(statusCode, cloudflareChallenge) ||
         isLikelyChallengePage({ title: renderMeta.title, htmlContent });
       addLogFields<"crawlerWorker.run">({
         "crawler.render_blocked": renderBlocked,

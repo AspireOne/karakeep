@@ -30,6 +30,7 @@ export type TracingAttributeKey =
   | "crawler.contentType"
   | "crawler.statusCode"
   | "crawler.proxy"
+  | "crawler.fetchSource"
   | "crawler.cleanup.hasPage"
   | "crawler.cleanup.pageClosed"
   | "crawler.cleanup.contextClosed"

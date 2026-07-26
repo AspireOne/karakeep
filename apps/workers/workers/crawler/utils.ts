@@ -40,3 +40,14 @@ export function shouldRetryCrawlStatusCode(statusCode: number | null): boolean {
   }
   return statusCode === 403 || statusCode === 429 || statusCode >= 500;
 }
+
+export function shouldRetryCrawlResult(
+  statusCode: number | null,
+  cloudflareChallenge: boolean,
+): boolean {
+  return cloudflareChallenge || shouldRetryCrawlStatusCode(statusCode);
+}
+
+export function allowBrowserlessFallbackForRun(runNumber: number): boolean {
+  return runNumber === 0;
+}

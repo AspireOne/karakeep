@@ -140,6 +140,7 @@ function isHostnameAllowedForInternalAccess(hostname: string): boolean {
 export async function validateUrl(
   urlCandidate: string,
   runningInProxyContext: boolean,
+  allowConfiguredInternalHostnames = true,
 ): Promise<UrlValidationResult> {
   let parsedUrl: URL;
   try {
@@ -168,7 +169,10 @@ export async function validateUrl(
     } as const;
   }
 
-  if (isHostnameAllowedForInternalAccess(hostname)) {
+  if (
+    allowConfiguredInternalHostnames &&
+    isHostnameAllowedForInternalAccess(hostname)
+  ) {
     return { ok: true, url: parsedUrl } as const;
   }
 

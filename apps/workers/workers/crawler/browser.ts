@@ -183,7 +183,7 @@ export async function startBrowserInstance() {
       timeout: 5000,
     });
   } else {
-    logger.info(`Running in browserless mode`);
+    logger.info(`No local browser backend configured`);
     return undefined;
   }
 }

@@ -6,6 +6,7 @@ type EventLogInternal =
       "crawler.domain"?: string;
       "crawler.status_code"?: number | null;
       "crawler.proxy"?: string;
+      "crawler.fetch_source"?: "archive" | "browser" | "browserless" | "http";
       // Outcome of the preflight probe's metadata extraction.
       "crawler.probe.metadata"?:
         | "extracted"

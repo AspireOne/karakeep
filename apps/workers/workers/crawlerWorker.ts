@@ -55,7 +55,11 @@ import {
   writeProbeMetadata,
 } from "./crawler/probe";
 import type { UrlProbeResult } from "./crawler/probe";
-import { redactUrlCredentials, truncateUrl } from "./crawler/utils";
+import {
+  allowBrowserlessFallbackForRun,
+  redactUrlCredentials,
+  truncateUrl,
+} from "./crawler/utils";
 
 // Re-exported for the adhoc crawl CLI (scripts/crawlAdhoc.ts).
 export { crawlPage } from "./crawler/crawlPage";
@@ -81,25 +85,26 @@ export class CrawlerWorker {
   static async prepareForAdhoc(): Promise<void> {
     await CrawlerWorker.ensureInitialized();
 
-    // The adhoc CLI exists to exercise the REAL browser path. When no browser is
-    // reachable, crawlPage() silently falls back to a plain HTTP fetch
-    // (browserlessCrawlPage), which would quietly corrupt A/B results with a run
-    // that never executed JS/screenshots. Fail loudly instead. Two cases where
-    // the fallback is silent: no browser is configured at all, and a
-    // non-on-demand connection that failed to establish at init (globalBrowser
-    // stays undefined). On-demand connections throw per-crawl, so those surface
-    // as visible errors already.
+    // The adhoc CLI must exercise either a real browser or the Browserless
+    // challenge fallback. A plain HTTP-only run would quietly corrupt results
+    // that are meant to cover rendered content and screenshots.
     const hasBrowserBackend =
       !!serverConfig.crawler.browserWebUrl ||
       !!serverConfig.crawler.browserWebSocketUrl;
-    if (!hasBrowserBackend) {
+    const hasBrowserlessFallback = !!serverConfig.crawler.browserlessToken;
+    if (!hasBrowserBackend && !hasBrowserlessFallback) {
       throw new Error(
         "[adhoc] No browser backend configured — refusing to run. crawlPage() " +
-          "would silently fall back to a plain HTTP fetch. Set BROWSER_WEB_URL " +
-          "or BROWSER_WEBSOCKET_URL to a reachable Chrome.",
+          "would only perform a plain HTTP fetch. Set BROWSER_WEB_URL / " +
+          "BROWSER_WEBSOCKET_URL or BROWSERLESS_TOKEN.",
       );
     }
-    if (!serverConfig.crawler.browserConnectOnDemand && !getGlobalBrowser()) {
+    if (
+      hasBrowserBackend &&
+      !hasBrowserlessFallback &&
+      !serverConfig.crawler.browserConnectOnDemand &&
+      !getGlobalBrowser()
+    ) {
       throw new Error(
         "[adhoc] Browser failed to connect — refusing to run. crawlPage() would " +
           "silently fall back to a plain HTTP fetch. Check that BROWSER_WEB_URL / " +
@@ -387,12 +392,19 @@ async function runCrawler(
   // it — reload it from the bookmark row instead.
   const reuseStoredProbeMetadata =
     job.runNumber > 0 && probeMetadataAt !== null;
-  const { contentType, metadata: probeMetadata }: UrlProbeResult =
-    precrawledArchiveAssetId
-      ? { contentType: ASSET_TYPES.TEXT_HTML, metadata: Promise.resolve(null) }
-      : await getContentTypeAndMetadata(url, jobId, job.abortSignal, runProxy, {
-          skipMetadataExtraction: reuseStoredProbeMetadata,
-        });
+  const {
+    contentType,
+    cloudflareChallenge,
+    metadata: probeMetadata,
+  }: UrlProbeResult = precrawledArchiveAssetId
+    ? {
+        contentType: ASSET_TYPES.TEXT_HTML,
+        cloudflareChallenge: false,
+        metadata: Promise.resolve(null),
+      }
+    : await getContentTypeAndMetadata(url, jobId, job.abortSignal, runProxy, {
+        skipMetadataExtraction: reuseStoredProbeMetadata,
+      });
   job.abortSignal.throwIfAborted();
 
   // Link bookmarks get transformed into asset bookmarks if they point to a supported asset instead of a webpage
@@ -464,6 +476,8 @@ async function runCrawler(
       archiveFullPage,
       forceStorePdf: storePdf ?? false,
       numRetriesLeft,
+      allowBrowserlessFallback: allowBrowserlessFallbackForRun(job.runNumber),
+      cloudflareChallengeHint: cloudflareChallenge,
       abortSignal: job.abortSignal,
       runProxy,
       probeMetadataPromise,
