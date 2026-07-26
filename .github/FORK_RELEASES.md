@@ -19,7 +19,9 @@ path.
 
 Every release builds only `ghcr.io/aspireone/karakeep` for `linux/amd64`, using
 the `aio` Docker target. The immutable version tag and mutable `release` tag are
-promoted from the same verified digest. Coolify should track:
+promoted from the same verified direct image manifest. Build provenance is
+disabled so the amd64 image is not wrapped in an OCI index containing an
+attestation manifest. Coolify should track:
 
 ```text
 ghcr.io/aspireone/karakeep:release
@@ -40,9 +42,18 @@ image may remain in GHCR after a late failure; it is harmless and is not
 deployable by the configured tags.
 
 Rerunning the same source reuses its existing fork version. A published GitHub
-release counts as complete only when its recorded digest matches the immutable
-image tag and its Git tag points to the built commit. Missing or partial
-publication is rebuilt and repaired.
+release counts as complete only when its recorded digest matches both the
+immutable image tag and mutable `release` tag, and its Git tag points to the
+built commit. If a verified immutable image already exists, recovery reuses its
+digest instead of rebuilding or overwriting it. The workflow fails if that tag
+has the wrong source labels, platform, or manifest type.
+
+The mutable tag is promoted only after the immutable tag and GitHub release
+exist, with `main` checked immediately before and after the registry update. If
+`main` advances during that update, the workflow restores the previously
+observed mutable digest when it can do so safely. The immutable version remains
+published as an auditable successful build; the queued run for the newer
+`main` tip receives the next fork version.
 
 To resolve an upstream conflict:
 
@@ -58,8 +69,9 @@ that the bare version has been superseded and does not mislabel personal source
 with the bare upstream version.
 
 If a run fails after moving an image tag but before creating the GitHub release,
-rerun the workflow. It will rebuild the same commit and repair the release. Do
-not manually reuse a `fork-v...` tag for different source.
+rerun the workflow. It will verify and reuse the immutable digest, then repair
+the missing release state. Do not manually reuse a `fork-v...` tag for
+different source.
 
 ## One-time GitHub and Coolify setup
 

@@ -256,13 +256,62 @@ jobs:
         if: steps.release.outputs.proceed == 'true'
         id: complete
         env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
 
+          digest_for() {
+            docker buildx imagetools inspect "$1" 2>/dev/null \
+              | awk '$1 == "Digest:" { print $2; exit }'
+          }
+
+          verify_direct_amd64_image() {
+            local ref="$1"
+            local raw image
+
+            raw="$(docker buildx imagetools inspect "$ref" --raw)"
+            printf '%s\n' "$raw" | jq -e '
+              (
+                .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+              )
+              and (has("manifests") | not)
+            ' >/dev/null
+
+            image="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}')"
+            printf '%s\n' "$image" | jq -e \
+              --arg revision "$EXPECTED_COMMIT" \
+              --arg version "$RELEASE_VERSION" '
+                .os == "linux"
+                and .architecture == "amd64"
+                and .config.Labels["org.opencontainers.image.revision"] == $revision
+                and .config.Labels["org.opencontainers.image.version"] == $version
+              ' >/dev/null
+          }
+
           DONE=false
+          IMMUTABLE_DIGEST=""
+          IMMUTABLE_REF="${IMAGE_NAME}:${RELEASE_VERSION}"
+
+          if IMMUTABLE_DIGEST="$(digest_for "$IMMUTABLE_REF")" \
+              && [ -n "$IMMUTABLE_DIGEST" ]; then
+            if [[ ! "$IMMUTABLE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::$IMMUTABLE_REF returned invalid digest '$IMMUTABLE_DIGEST'."
+              exit 1
+            fi
+            if ! verify_direct_amd64_image "$IMMUTABLE_REF"; then
+              echo "::error::$IMMUTABLE_REF is not the expected direct linux/amd64 manifest for $EXPECTED_COMMIT."
+              echo "::error::Refusing to overwrite an existing immutable version tag."
+              exit 1
+            fi
+            echo "Found verified immutable image $IMMUTABLE_REF@$IMMUTABLE_DIGEST."
+          else
+            IMMUTABLE_DIGEST=""
+          fi
+
           BODY=""
           if BODY="$(
             gh release view "$RELEASE_TAG" \
@@ -276,26 +325,26 @@ jobs:
                 | head -1 \
                 || true
             )"
-            IMAGE_INFO="$(docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_VERSION}" 2>/dev/null || true)"
-            IMAGE_DIGEST="$(
-              printf '%s\n' "$IMAGE_INFO" \
-                | awk '$1 == "Digest:" { print $2; exit }'
-            )"
+            MUTABLE_DIGEST="$(digest_for "${IMAGE_NAME}:release" || true)"
             TAG_COMMIT="$(git rev-list -n 1 "$RELEASE_TAG" 2>/dev/null || true)"
 
             if [ -n "$RELEASE_DIGEST" ] \
-                && [ "$RELEASE_DIGEST" = "$IMAGE_DIGEST" ] \
-                && [ "$TAG_COMMIT" = "$(git rev-parse HEAD)" ]; then
+                && [ "$RELEASE_DIGEST" = "$IMMUTABLE_DIGEST" ] \
+                && [ "$MUTABLE_DIGEST" = "$IMMUTABLE_DIGEST" ] \
+                && [ "$TAG_COMMIT" = "$EXPECTED_COMMIT" ]; then
               DONE=true
             fi
           fi
 
           if [ "$DONE" = "true" ]; then
-            echo "$RELEASE_TAG already has a published release and matching image digest."
+            echo "$RELEASE_TAG already has a published release and matching immutable and mutable image tags."
           else
-            echo "$RELEASE_TAG is absent or incomplete; it will be built or repaired."
+            echo "$RELEASE_TAG is absent or incomplete; it will be built or repaired without replacing an existing immutable image."
           fi
-          echo "done=$DONE" >> "$GITHUB_OUTPUT"
+          {
+            echo "done=$DONE"
+            echo "immutable_digest=$IMMUTABLE_DIGEST"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Remove registry credentials before validation
         if: steps.release.outputs.proceed == 'true'
@@ -304,30 +353,48 @@ jobs:
       # ---- Validation: no branch or deployable image tag has changed yet ----
 
       - name: Set up Node and install dependencies
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         uses: ./tooling/github/setup
 
       - name: Lint and validate workspace metadata
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         run: pnpm lint && pnpm exec sherif
 
       - name: Check formatting
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         run: pnpm format
 
       - name: Typecheck
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         run: pnpm typecheck
 
       - name: Run unit tests
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         run: |
           pnpm --filter @karakeep/shared test
           pnpm --filter @karakeep/trpc test
           pnpm --filter @karakeep/workers test
 
       - name: Check generated OpenAPI specification
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         working-directory: packages/open-api
         run: |
           pnpm run generate
@@ -339,7 +406,10 @@ jobs:
           fi
 
       - name: Run end-to-end tests
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         id: e2e
         working-directory: packages/e2e_tests
         run: pnpm test
@@ -363,7 +433,10 @@ jobs:
           password: ${{ github.token }}
 
       - name: Build and push amd64 AIO image by digest
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         id: build
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
@@ -378,14 +451,20 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ steps.release.outputs.commit }}
             org.opencontainers.image.version=${{ steps.release.outputs.version }}
+          provenance: false
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=fork-aio-amd64
           cache-to: type=gha,mode=max,scope=fork-aio-amd64
 
       - name: Verify built image digest and platform
-        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
         env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -393,10 +472,41 @@ jobs:
             echo "::error::Build returned invalid digest '$IMAGE_DIGEST'."
             exit 1
           fi
-          docker buildx imagetools inspect "${IMAGE_NAME}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${IMAGE_NAME}@${IMAGE_DIGEST}" \
-            --format '{{json .Image}}' \
-            | jq -e '.os == "linux" and .architecture == "amd64"' >/dev/null
+          REF="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          docker buildx imagetools inspect "$REF"
+          docker buildx imagetools inspect "$REF" --raw \
+            | jq -e '
+                (
+                  .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                  or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+                )
+                and (has("manifests") | not)
+              ' >/dev/null
+          docker buildx imagetools inspect "$REF" --format '{{json .Image}}' \
+            | jq -e \
+              --arg revision "$EXPECTED_COMMIT" \
+              --arg version "$RELEASE_VERSION" '
+                .os == "linux"
+                and .architecture == "amd64"
+                and .config.Labels["org.opencontainers.image.revision"] == $revision
+                and .config.Labels["org.opencontainers.image.version"] == $version
+              ' >/dev/null
+
+      - name: Select verified image digest
+        if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
+        id: image
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          IMMUTABLE_DIGEST: ${{ steps.complete.outputs.immutable_digest }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_DIGEST="${IMMUTABLE_DIGEST:-$BUILD_DIGEST}"
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::No verified image digest is available for publication."
+            exit 1
+          fi
+          echo "digest=$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Push tested mirror commit to main
         if: >-
@@ -412,11 +522,11 @@ jobs:
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             HEAD:main
 
-      - name: Confirm main still points to the built commit
+      - name: Confirm main still points to the verified commit
         if: steps.release.outputs.proceed == 'true' && steps.complete.outputs.done != 'true'
         id: current
         env:
-          BUILT_COMMIT: ${{ steps.release.outputs.commit }}
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -424,53 +534,63 @@ jobs:
           MAIN_COMMIT="$(
             gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha
           )"
-          if [ "$BUILT_COMMIT" != "$MAIN_COMMIT" ]; then
+          if [ "$EXPECTED_COMMIT" != "$MAIN_COMMIT" ]; then
             echo "::notice::main advanced during the build; leaving deployable tags unchanged."
             echo "current=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "current=true" >> "$GITHUB_OUTPUT"
 
-      - name: Promote verified digest to version and release tags
+      - name: Promote verified digest to immutable version tag
         if: steps.current.outputs.current == 'true'
         env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
 
-          # --prefer-index=false preserves the single-platform manifest, so both tags
-          # resolve directly to the exact digest verified above.
-          docker buildx imagetools create \
-            --prefer-index=false \
-            --tag "${IMAGE_NAME}:${RELEASE_VERSION}" \
-            --tag "${IMAGE_NAME}:release" \
-            "${IMAGE_NAME}@${IMAGE_DIGEST}"
-
           digest_for() {
-            docker buildx imagetools inspect "$1" \
+            docker buildx imagetools inspect "$1" 2>/dev/null \
               | awk '$1 == "Digest:" { print $2; exit }'
           }
 
-          VERSION_DIGEST="$(digest_for "${IMAGE_NAME}:${RELEASE_VERSION}")"
-          RELEASE_DIGEST="$(digest_for "${IMAGE_NAME}:release")"
-          if [ "$VERSION_DIGEST" != "$IMAGE_DIGEST" ] \
-              || [ "$RELEASE_DIGEST" != "$IMAGE_DIGEST" ]; then
-            echo "::error::Promoted tags do not resolve to the verified build digest."
+          VERSION_REF="${IMAGE_NAME}:${RELEASE_VERSION}"
+          EXISTING_DIGEST="$(digest_for "$VERSION_REF" || true)"
+          if [ -n "$EXISTING_DIGEST" ]; then
+            if [ "$EXISTING_DIGEST" != "$IMAGE_DIGEST" ]; then
+              echo "::error::Refusing to replace immutable $VERSION_REF ($EXISTING_DIGEST) with $IMAGE_DIGEST."
+              exit 1
+            fi
+            echo "$VERSION_REF already resolves to the verified digest."
+          else
+            # With provenance disabled the source is a direct manifest. This option
+            # preserves that format instead of wrapping it in a one-entry index.
+            docker buildx imagetools create \
+              --prefer-index=false \
+              --tag "$VERSION_REF" \
+              "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          fi
+
+          VERSION_DIGEST="$(digest_for "$VERSION_REF")"
+          if [ "$VERSION_DIGEST" != "$IMAGE_DIGEST" ]; then
+            echo "::error::$VERSION_REF does not resolve to the verified build digest."
             exit 1
           fi
 
-          for REF in "${IMAGE_NAME}:${RELEASE_VERSION}" "${IMAGE_NAME}:release"; do
-            docker buildx imagetools inspect "$REF" \
-              --format '{{json .Image}}' \
-              | jq -e '.os == "linux" and .architecture == "amd64"' >/dev/null
-          done
+          docker buildx imagetools inspect "$VERSION_REF" --raw \
+            | jq -e '
+                (
+                  .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                  or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+                )
+                and (has("manifests") | not)
+              ' >/dev/null
 
       - name: Create or repair GitHub release
         if: steps.current.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           RELEASE_BASE: ${{ steps.release.outputs.base }}
           RELEASE_MODE: ${{ steps.release.outputs.mode }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
@@ -478,14 +598,6 @@ jobs:
           UPSTREAM_TAG: ${{ steps.release.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Removing incomplete release $RELEASE_TAG before recreating it."
-            gh release delete "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --yes \
-              --cleanup-tag
-          fi
 
           if TAG_COMMIT="$(git rev-list -n 1 "$RELEASE_TAG" 2>/dev/null)" \
               && [ "$TAG_COMMIT" != "$(git rev-parse HEAD)" ]; then
@@ -519,6 +631,8 @@ jobs:
             echo "- \`${IMAGE_NAME}:release\`"
             echo "- Digest: \`${IMAGE_DIGEST}\`"
             echo "- Platform: \`linux/amd64\`"
+            echo
+            echo "The mutable \`release\` tag advances only while this commit remains the tip of \`main\`."
           } >> release_notes.md
 
           CURRENT_LATEST="$(
@@ -539,17 +653,111 @@ jobs:
             LATEST="--latest=false"
           fi
 
-          gh release create "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$RELEASE_VERSION" \
-            --target "$(git rev-parse HEAD)" \
-            --notes-file release_notes.md \
-            "$LATEST"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" \
+              --target "$(git rev-parse HEAD)" \
+              --notes-file release_notes.md \
+              --draft=false \
+              "$LATEST"
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_VERSION" \
+              --target "$(git rev-parse HEAD)" \
+              --notes-file release_notes.md \
+              "$LATEST"
+          fi
+
+      - name: Advance mutable release tag if source is still current
+        if: steps.current.outputs.current == 'true'
+        id: mutable
+        env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          digest_for() {
+            docker buildx imagetools inspect "$1" 2>/dev/null \
+              | awk '$1 == "Digest:" { print $2; exit }'
+          }
+
+          main_commit() {
+            gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha
+          }
+
+          RELEASE_REF="${IMAGE_NAME}:release"
+          PREVIOUS_DIGEST="$(digest_for "$RELEASE_REF" || true)"
+          if [ "$(main_commit)" != "$EXPECTED_COMMIT" ]; then
+            echo "::notice::main advanced before mutable-tag promotion; $RELEASE_REF remains unchanged."
+            echo "state=unchanged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "$RELEASE_REF" \
+            "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+          PROMOTED_DIGEST="$(digest_for "$RELEASE_REF")"
+          if [ "$PROMOTED_DIGEST" != "$IMAGE_DIGEST" ]; then
+            echo "::error::$RELEASE_REF does not resolve to the verified build digest."
+            exit 1
+          fi
+          docker buildx imagetools inspect "$RELEASE_REF" --raw \
+            | jq -e '
+                (
+                  .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                  or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+                )
+                and (has("manifests") | not)
+              ' >/dev/null
+
+          if [ "$(main_commit)" = "$EXPECTED_COMMIT" ]; then
+            echo "state=promoted" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A push landed during the registry update. Restore only the digest observed
+          # by this serialized run, and only while our own digest is still present.
+          CURRENT_DIGEST="$(digest_for "$RELEASE_REF" || true)"
+          if [ -n "$PREVIOUS_DIGEST" ] \
+              && [ "$PREVIOUS_DIGEST" != "$IMAGE_DIGEST" ] \
+              && [ "$CURRENT_DIGEST" = "$IMAGE_DIGEST" ]; then
+            if docker buildx imagetools inspect "${IMAGE_NAME}@${PREVIOUS_DIGEST}" --raw \
+                | jq -e '
+                    (
+                      .mediaType == "application/vnd.oci.image.manifest.v1+json"
+                      or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+                    )
+                    and (has("manifests") | not)
+                  ' >/dev/null; then
+              docker buildx imagetools create \
+                --prefer-index=false \
+                --tag "$RELEASE_REF" \
+                "${IMAGE_NAME}@${PREVIOUS_DIGEST}"
+              RESTORED_DIGEST="$(digest_for "$RELEASE_REF")"
+              if [ "$RESTORED_DIGEST" != "$PREVIOUS_DIGEST" ]; then
+                echo "::error::Failed to restore $RELEASE_REF to $PREVIOUS_DIGEST."
+                exit 1
+              fi
+              echo "::notice::main advanced during promotion; restored $RELEASE_REF to $PREVIOUS_DIGEST."
+              echo "state=restored" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "::warning::main advanced during the first mutable-tag promotion, but no safe prior direct manifest was available to restore."
+          echo "state=promoted-before-main-advanced" >> "$GITHUB_OUTPUT"
 
       - name: Write release summary
         if: steps.current.outputs.current == 'true'
         env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          MUTABLE_STATE: ${{ steps.mutable.outputs.state }}
           RELEASE_MODE: ${{ steps.release.outputs.mode }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
@@ -561,6 +769,7 @@ jobs:
             echo "- **Git tag:** ${RELEASE_TAG}"
             echo "- **Image:** \`${IMAGE_NAME}:${RELEASE_VERSION}\`"
             echo "- **Mutable image:** \`${IMAGE_NAME}:release\`"
+            echo "- **Mutable tag result:** ${MUTABLE_STATE}"
             echo "- **Digest:** \`${IMAGE_DIGEST}\`"
             echo "- **Platform:** \`linux/amd64\`"
           } >> "$GITHUB_STEP_SUMMARY"
