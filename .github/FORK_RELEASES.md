@@ -11,8 +11,20 @@ path.
 - A clean upstream release is merged into `main`, validated, and published with
   the bare upstream version. For example, `v0.33.0` becomes fork release
   `0.33.0` under Git tag `fork-v0.33.0`.
-- A push to `main` publishes the current fork tip with a fourth component.
-  Personal releases following `0.33.0` are `0.33.0.1`, `0.33.0.2`, and so on.
+- A push to `main` publishes the current fork tip only when the head commit
+  message contains `[release]`. Personal releases following `0.33.0` are
+  `0.33.0.1`, `0.33.0.2`, and so on.
+- Ordinary pushes accumulate on `main` without building an image or creating a
+  release. A later `[release]` commit includes all accumulated changes. To
+  release without another source change:
+
+  ```bash
+  git commit --allow-empty -m "chore: release fork [release]"
+  git push
+  ```
+
+- `[skip ci]` remains available when all GitHub Actions should be suppressed; it
+  is not needed merely to avoid a fork release.
 - The initial fork release is intentionally `0.32.0.1` because the fork already
   contains changes on top of upstream `v0.32.0`.
 - Fork-prefixed Git tags never collide with upstream server or mobile tags.
@@ -64,9 +76,10 @@ git merge <upstream-vX.Y.Z-tag>
 git push origin main
 ```
 
-That push creates a fourth-component release. The following scheduled run sees
-that the bare version has been superseded and does not mislabel personal source
-with the bare upstream version.
+Push the resolved merge without `[release]`, then let the following scheduled
+run—or a manual workflow dispatch—publish the bare upstream version. Adding
+`[release]` instead intentionally publishes it as a fourth-component personal
+release, and the following mirror run treats that bare version as superseded.
 
 If a run fails after moving an image tag but before creating the GitHub release,
 rerun the workflow. It will verify and reuse the immutable digest, then repair

@@ -2,7 +2,8 @@ name: Sync, Build, and Release Fork
 
 # Two modes, one release path:
 #  - schedule / workflow_dispatch: merge the newest stable upstream server release.
-#  - push to main: publish the current fork tip as a fourth-component release.
+#  - push to main with [release] in the head commit message: publish the current
+#    fork tip as a fourth-component release. Other pushes skip this job.
 #
 # Mirror pushes use GITHUB_TOKEN, so GitHub does not recursively trigger personal
 # mode. Fork tags are prefixed with "fork-v" to avoid colliding with upstream tags.
@@ -31,6 +32,9 @@ env:
 
 jobs:
   release:
+    if: >-
+      github.event_name != 'push' ||
+      contains(github.event.head_commit.message, '[release]')
     runs-on: ubuntu-latest
     steps:
       - name: Check out release source
