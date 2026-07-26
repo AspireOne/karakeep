@@ -1,0 +1,57 @@
+name: Keep Fork Release Schedule Active
+
+# Public repositories can have scheduled workflows disabled after long periods of
+# inactivity. This inexpensive weekly check keeps the upstream mirror dependable.
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Push an empty commit if main has gone quiet
+        env:
+          MAX_QUIET_DAYS: "30"
+        run: |
+          set -euo pipefail
+
+          LAST_COMMIT_TIME="$(git log -1 --format=%ct)"
+          AGE_DAYS=$(( ( $(date +%s) - LAST_COMMIT_TIME ) / 86400 ))
+          echo "Latest main commit is ${AGE_DAYS} days old."
+
+          if [ "$AGE_DAYS" -lt "$MAX_QUIET_DAYS" ]; then
+            echo "Repository activity is within the ${MAX_QUIET_DAYS}-day threshold."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty \
+            -m "chore: keep fork release schedule active [skip ci]" \
+            -m "Create repository activity before GitHub can disable the scheduled upstream release check."
+          git push origin HEAD:main
+
+      - name: Re-enable scheduled fork workflows
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for WORKFLOW in fork-release.yml keepalive.yml; do
+            gh api \
+              --method PUT \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/enable" \
+              --silent \
+              || echo "::warning::Could not re-enable ${WORKFLOW}."
+          done

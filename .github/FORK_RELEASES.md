@@ -1,0 +1,81 @@
+# Fork release maintenance
+
+This fork follows upstream Karakeep releases while publishing its own all-in-one
+container image. `.github/workflows/fork-release.yml` is the only fork release
+path.
+
+## Release model
+
+- A nightly or manually dispatched run queries published, non-prerelease
+  `karakeep-app/karakeep` releases whose tags exactly match `vX.Y.Z`.
+- A clean upstream release is merged into `main`, validated, and published with
+  the bare upstream version. For example, `v0.33.0` becomes fork release
+  `0.33.0` under Git tag `fork-v0.33.0`.
+- A push to `main` publishes the current fork tip with a fourth component.
+  Personal releases following `0.33.0` are `0.33.0.1`, `0.33.0.2`, and so on.
+- The initial fork release is intentionally `0.32.0.1` because the fork already
+  contains changes on top of upstream `v0.32.0`.
+- Fork-prefixed Git tags never collide with upstream server or mobile tags.
+
+Every release builds only `ghcr.io/aspireone/karakeep` for `linux/amd64`, using
+the `aio` Docker target. The immutable version tag and mutable `release` tag are
+promoted from the same verified digest. Coolify should track:
+
+```text
+ghcr.io/aspireone/karakeep:release
+```
+
+The full fork version is stored in `SERVER_VERSION`. The three-component
+upstream base is stored separately in `CHANGELOG_VERSION`, allowing the UI to
+display the fork version while loading and comparing official upstream release
+information correctly.
+
+## Failure and recovery behavior
+
+The workflow is serialized and validates source before changing `main` or
+deployable image tags. It fails without touching `main` when an upstream merge
+conflicts. Validation, E2E, or Docker failures likewise leave `main`, the
+immutable image tag, and `release` unchanged. A content-addressed, untagged
+image may remain in GHCR after a late failure; it is harmless and is not
+deployable by the configured tags.
+
+Rerunning the same source reuses its existing fork version. A published GitHub
+release counts as complete only when its recorded digest matches the immutable
+image tag and its Git tag points to the built commit. Missing or partial
+publication is rebuilt and repaired.
+
+To resolve an upstream conflict:
+
+```bash
+git fetch --tags upstream
+git merge <upstream-vX.Y.Z-tag>
+# Resolve conflicts while preserving both upstream intent and fork patches.
+git push origin main
+```
+
+That push creates a fourth-component release. The following scheduled run sees
+that the bare version has been superseded and does not mislabel personal source
+with the bare upstream version.
+
+If a run fails after moving an image tag but before creating the GitHub release,
+rerun the workflow. It will rebuild the same commit and repair the release. Do
+not manually reuse a `fork-v...` tag for different source.
+
+## One-time GitHub and Coolify setup
+
+1. In the fork's Actions settings, keep `CI`, `Sync, Build, and Release Fork`,
+   and `Keep Fork Release Schedule Active` enabled.
+2. Disable upstream artifact-publishing workflows in the GitHub UI:
+   `Build and Push Docker`, the Android/iOS/extension release builds, and the
+   CLI/SDK/MCP npm publishing workflows. Keep their files unchanged so upstream
+   merges remain clean.
+3. Allow Actions to read and write repository contents and packages. The fork
+   workflow uses only its scoped `GITHUB_TOKEN`; no PAT is required.
+4. After the first run creates the GHCR package, change its visibility to
+   public and confirm both the immutable version and `release` tags exist.
+5. Configure Coolify for
+   `ghcr.io/aspireone/karakeep:release` and enable its normal mutable-tag pull
+   behavior (or redeploy manually). The workflow does not call Coolify.
+
+For rollback, select an immutable version tag or the digest recorded in its
+GitHub release, then redeploy that reference in Coolify.

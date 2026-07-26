@@ -32,6 +32,7 @@ export const ClientConfigCtx = createContext<ClientConfig>({
     privacyPolicyUrl: undefined,
   },
   serverVersion: undefined,
+  changelogVersion: undefined,
   disableNewReleaseCheck: true,
 });
 

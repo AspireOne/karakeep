@@ -35,5 +35,6 @@ export const zClientConfigSchema = z.object({
     privacyPolicyUrl: z.string().optional(),
   }),
   serverVersion: z.string().optional(),
+  changelogVersion: z.string().optional(),
   disableNewReleaseCheck: z.boolean(),
 });

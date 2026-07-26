@@ -579,6 +579,7 @@ export const clientConfig = {
     privacyPolicyUrl: serverConfig.legal.privacyPolicyUrl,
   },
   serverVersion: serverConfig.serverVersion,
+  changelogVersion: serverConfig.changelogVersion,
   disableNewReleaseCheck: serverConfig.disableNewReleaseCheck,
 };
 export type ClientConfig = typeof clientConfig;

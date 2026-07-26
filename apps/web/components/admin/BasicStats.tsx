@@ -11,7 +11,7 @@ const REPO_LATEST_RELEASE_API =
   "https://api.github.com/repos/karakeep-app/karakeep/releases/latest";
 const REPO_RELEASE_PAGE = "https://github.com/karakeep-app/karakeep/releases";
 
-function useLatestRelease() {
+function useLatestRelease(enabled: boolean) {
   const { data } = useQuery({
     queryKey: ["latest-release"],
     queryFn: async () => {
@@ -23,17 +23,20 @@ function useLatestRelease() {
       return data.name;
     },
     staleTime: 60 * 60 * 1000,
-    enabled: !useClientConfig().disableNewReleaseCheck,
+    enabled,
   });
   return data;
 }
 
 function ReleaseInfo() {
-  const currentRelease = useClientConfig().serverVersion ?? "NA";
-  const latestRelease = useLatestRelease();
+  const { changelogVersion, disableNewReleaseCheck, serverVersion } =
+    useClientConfig();
+  const currentRelease = serverVersion ?? "NA";
+  const upstreamBase = changelogVersion ?? serverVersion;
+  const latestRelease = useLatestRelease(!disableNewReleaseCheck);
 
   let newRelease;
-  if (latestRelease && currentRelease != latestRelease) {
+  if (latestRelease && upstreamBase != latestRelease) {
     newRelease = (
       // oxlint-disable-next-line no-html-link-for-pages
       <a
