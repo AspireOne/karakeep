@@ -1,3 +1,26 @@
+> [!NOTE]
+> ### 🌱 A small personal Karakeep fork
+>
+> Hello! This repository is my personal fork of
+> [Karakeep](https://github.com/karakeep-app/karakeep). It stays close to
+> upstream and follows new releases automatically, while giving me a cozy place
+> for the changes I need.
+>
+> **A few things growing here:**
+>
+> - 🛡️ A Browserless fallback for fetching metadata and thumbnails from
+>   Cloudflare-protected pages.
+> - 🔄 Automated upstream synchronization and verified `linux/amd64` AIO
+>   releases.
+> - ✨ More small features and bug fixes may appear over time as I keep using
+>   the app.
+>
+> This is not an official Karakeep distribution. For the original project,
+> documentation, and community support, please visit the
+> [upstream repository](https://github.com/karakeep-app/karakeep). Curious about
+> how this fork follows upstream? See the
+> [fork maintenance notes](.github/FORK_RELEASES.md).
+
 <div align="center">
     <a href="https://github.com/karakeep-app/karakeep/actions/workflows/ci.yml">
         <img alt="GitHub Actions Workflow Status" src="https://img.shields.io/github/actions/workflow/status/karakeep-app/karakeep/ci.yml" />
