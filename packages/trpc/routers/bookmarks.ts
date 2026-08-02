@@ -30,14 +30,20 @@ import {
 } from "@karakeep/shared-server";
 import { SUPPORTED_BOOKMARK_ASSET_TYPES } from "@karakeep/shared/assetdb";
 import serverConfig from "@karakeep/shared/config";
-import { InferenceClientFactory } from "@karakeep/shared/inference";
+import {
+  EmbeddingClientFactory,
+  InferenceClientFactory,
+} from "@karakeep/shared/inference";
 import logger from "@karakeep/shared/logger";
 import { buildSummaryPrompt } from "@karakeep/shared/prompts.server";
 import { EnqueueOptions } from "@karakeep/shared/queueing";
 import { getRateLimitClient } from "@karakeep/shared/ratelimiting";
 import { FilterQuery, getSearchClient } from "@karakeep/shared/search";
 import { parseSearchQuery } from "@karakeep/shared/searchQueryParser";
-import type { ZBookmarkContent } from "@karakeep/shared/types/bookmarks";
+import type {
+  ZBookmarkContent,
+  ZBookmarkSource,
+} from "@karakeep/shared/types/bookmarks";
 import {
   BookmarkTypes,
   DEFAULT_NUM_BOOKMARKS_PER_PAGE,
@@ -199,6 +205,14 @@ const highBookmarkCreationRateLimitConfig = {
   maxRequests: 30,
 } as const;
 
+// Automated bulk flows rely on the dedup path for idempotency, so hitting an
+// existing bookmark from them must stay a no-op instead of unarchiving it and
+// bumping it to the top of the list.
+const RESAVE_EXEMPT_SOURCES: ReadonlySet<ZBookmarkSource> = new Set([
+  "rss",
+  "import",
+]);
+
 async function shouldUseLowPriorityQueues(
   ctx: AuthedContext,
 ): Promise<boolean> {
@@ -265,7 +279,53 @@ export const bookmarksAppRouter = router({
             "bookmark.id": alreadyExists.id,
             "bookmark.already_existed": true,
           });
-          return { ...alreadyExists, alreadyExists: true };
+          if (input.source && RESAVE_EXEMPT_SOURCES.has(input.source)) {
+            return { ...alreadyExists, alreadyExists: true };
+          }
+          const now = new Date();
+          // Re-saving always restores the bookmark and bumps it back to the top
+          // of the list. The rest of the metadata is only overwritten when the
+          // caller actually supplied it, so a bare re-save doesn't wipe the
+          // title or the note that are already on the existing bookmark.
+          const resaved = {
+            createdAt: input.createdAt ?? now,
+            archived: input.archived ?? false,
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.favourited !== undefined
+              ? { favourited: input.favourited }
+              : {}),
+            ...(input.note !== undefined ? { note: input.note } : {}),
+            ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          };
+          await ctx.db
+            .update(bookmarks)
+            .set({ ...resaved, modifiedAt: now })
+            .where(
+              and(
+                eq(bookmarks.userId, ctx.user.id),
+                eq(bookmarks.id, alreadyExists.id),
+              ),
+            );
+          await Promise.all([
+            triggerSearchReindex(alreadyExists.id, {
+              groupId: ctx.user.id,
+            }),
+            new WebhooksService(ctx.db).triggerWebhook(
+              alreadyExists.id,
+              "edited",
+              ctx.user.id,
+              {
+                groupId: ctx.user.id,
+              },
+            ),
+          ]);
+
+          return {
+            ...alreadyExists,
+            ...resaved,
+            modifiedAt: now,
+            alreadyExists: true,
+          };
         }
       }
 
@@ -974,7 +1034,7 @@ export const bookmarksAppRouter = router({
         const hasQueryText = parsedQuery.text.trim().length > 0;
         let semanticInfraError: unknown;
         const semanticClients = await (async () => ({
-          inferenceClient: InferenceClientFactory.build(),
+          embeddingClient: EmbeddingClientFactory.build(),
           vectorStoreClient: await getVectorStoreClient(),
         }))().catch((error: unknown) => {
           if (input.searchMode === "semantic") {
@@ -983,14 +1043,14 @@ export const bookmarksAppRouter = router({
           semanticInfraError = error;
           return null;
         });
-        const inferenceClient = semanticClients?.inferenceClient;
+        const embeddingClient = semanticClients?.embeddingClient;
         const vectorStoreClient = semanticClients?.vectorStoreClient;
-        if (!hasQueryText || !inferenceClient || !vectorStoreClient) {
+        if (!hasQueryText || !embeddingClient || !vectorStoreClient) {
           if (input.searchMode === "semantic") {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: hasQueryText
-                ? "Semantic search requires configured inference and vector store providers"
+                ? "Semantic search requires configured embedding and vector store providers"
                 : "Semantic search requires a non-empty text query",
             });
           }
@@ -1017,14 +1077,14 @@ export const bookmarksAppRouter = router({
 
           const semanticSearch = async (limit: number) => {
             const embeddingResponse =
-              await inferenceClient.generateEmbeddingFromText([
+              await embeddingClient.generateEmbeddingFromText([
                 parsedQuery.text,
               ]);
             const vector = embeddingResponse.embeddings[0];
             if (!vector) {
               throw new TRPCError({
                 code: "INTERNAL_SERVER_ERROR",
-                message: "Inference provider returned no query embedding",
+                message: "Embedding provider returned no query embedding",
               });
             }
             return vectorStoreClient.search({

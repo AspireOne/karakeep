@@ -3,6 +3,7 @@ import type {
   PersistedClient,
   Persister,
 } from "@tanstack/react-query-persist-client";
+import { useSyncExternalStore } from "react";
 import {
   defaultShouldDehydrateQuery,
   onlineManager,
@@ -22,6 +23,17 @@ export function makeMobileQueryClient() {
       queries: {
         staleTime: 60_000,
         gcTime: CACHE_MAX_AGE,
+      },
+      mutations: {
+        // Now that onlineManager reports the real connectivity state, the
+        // default "online" mode would *pause* mutations fired while offline:
+        // onError never runs, isPending stays true forever, and because
+        // shouldDehydrateMutation is false they aren't persisted either -- so
+        // the write is silently lost on app kill with the UI still showing it
+        // as succeeded. Fail fast instead, so the existing onError handlers
+        // surface a toast. Revisit if we ever implement real offline queuing
+        // (persisted mutations + setMutationDefaults + resumePausedMutations).
+        networkMode: "always",
       },
     },
   });
@@ -244,6 +256,25 @@ export const queryPersister: Persister = {
 
 export function clearPersistedCache() {
   discardPersistedCache();
+}
+
+function subscribeToPersistedCache(onStoreChange: () => void) {
+  const listener = queryCacheStorage.addOnValueChangedListener(() => {
+    onStoreChange();
+  });
+  return () => listener.remove();
+}
+
+function getPersistedCacheSize() {
+  return queryCacheStorage.byteSize;
+}
+
+export function usePersistedCacheSize() {
+  return useSyncExternalStore(
+    subscribeToPersistedCache,
+    getPersistedCacheSize,
+    getPersistedCacheSize,
+  );
 }
 
 export function setupCachePersistence() {

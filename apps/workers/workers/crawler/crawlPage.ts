@@ -32,6 +32,11 @@ import serverConfig from "@karakeep/shared/config";
 import logger from "@karakeep/shared/logger";
 import { tryCatch } from "@karakeep/shared/tryCatch";
 
+import type { AutoconsentHandle } from "./autoconsent";
+import {
+  installAutoconsent,
+  waitForPageLoadAndAutoconsent,
+} from "./autoconsent";
 import {
   CONTEXT_CLOSE_TIMEOUT_MS,
   PAGE_CLOSE_TIMEOUT_MS,
@@ -230,12 +235,17 @@ async function installRedirectGuard(
  * Creates and configures the page: redirect guard, adblocking, dialog
  * auto-dismissal, media/SSRF request blocking, and abort wiring.
  */
+interface SetupPageResult {
+  page: Page;
+  autoconsent: AutoconsentHandle | undefined;
+}
+
 async function setupPage(
   context: BrowserContext,
   jobId: string,
   proxyConfig: BrowserContextOptions["proxy"],
   abortSignal: AbortSignal,
-): Promise<Page> {
+): Promise<SetupPageResult> {
   return await withSpan(
     tracer,
     "crawlerWorker.crawlPage.setupPage",
@@ -312,6 +322,11 @@ async function setupPage(
         await route.fallback();
       });
 
+      // Install autoconsent AFTER the redirect guard and SSRF request router
+      // are in place (conservative ordering; it injects scripts). No-op unless
+      // enabled and the bundle loaded.
+      const autoconsent = await installAutoconsent(nextPage, jobId);
+
       // On abort, immediately stop intercepting requests so that
       // in-flight route handlers don't block page/context closure.
       abortSignal.addEventListener(
@@ -327,7 +342,7 @@ async function setupPage(
         { once: true },
       );
 
-      return nextPage;
+      return { page: nextPage, autoconsent };
     },
   );
 }
@@ -673,7 +688,9 @@ async function crawlPagePrimary(
           );
         }
 
-        page = await setupPage(context, jobId, proxyConfig, abortSignal);
+        const setup = await setupPage(context, jobId, proxyConfig, abortSignal);
+        page = setup.page;
+        const autoconsentHandle = setup.autoconsent;
 
         // page is guaranteed to be assigned here; alias to a const for
         // TypeScript narrowing so the rest of the try block sees `Page`.
@@ -737,7 +754,7 @@ async function crawlPagePrimary(
         );
 
         // Wait until network is relatively idle or timeout after 5 seconds
-        await withSpan(
+        const pageLoad = withSpan(
           tracer,
           "crawlerWorker.crawlPage.waitForLoadState",
           {
@@ -756,6 +773,12 @@ async function crawlPagePrimary(
               abortRace(abortSignal),
             );
           },
+        );
+
+        await waitForPageLoadAndAutoconsent(
+          pageLoad,
+          autoconsentHandle,
+          abortSignal,
         );
 
         abortSignal.throwIfAborted();

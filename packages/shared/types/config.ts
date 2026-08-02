@@ -12,6 +12,7 @@ export const zClientConfigSchema = z.object({
   auth: z.object({
     disableSignups: z.boolean(),
     disablePasswordAuth: z.boolean(),
+    oauthAutoRedirect: z.boolean(),
   }),
   turnstile: z
     .object({
@@ -30,6 +31,9 @@ export const zClientConfigSchema = z.object({
   search: z.object({
     semanticSearchEnabled: z.boolean(),
   }),
+  stripe: z.object({
+    isConfigured: z.boolean(),
+  }),
   legal: z.object({
     termsOfServiceUrl: z.string().optional(),
     privacyPolicyUrl: z.string().optional(),
@@ -38,3 +42,5 @@ export const zClientConfigSchema = z.object({
   changelogVersion: z.string().optional(),
   disableNewReleaseCheck: z.boolean(),
 });
+
+export type ZClientConfig = z.infer<typeof zClientConfigSchema>;
