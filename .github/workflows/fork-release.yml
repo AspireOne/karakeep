@@ -1,16 +1,16 @@
 name: Sync, Build, and Release Fork
 
 # Two modes, one release path:
-#  - schedule / workflow_dispatch: merge the newest stable upstream server release.
+#  - workflow_dispatch: merge the newest stable upstream server release.
 #  - push to main with [release] in the head commit message: publish the current
 #    fork tip as a fourth-component release. Other pushes skip this job.
+#
+# Nothing runs on a schedule: upstream is reconciled by hand every few months,
+# so a release only happens when one of the two triggers above is used.
 #
 # Mirror pushes use GITHUB_TOKEN, so GitHub does not recursively trigger personal
 # mode. Fork tags are prefixed with "fork-v" to avoid colliding with upstream tags.
 on:
-  schedule:
-    # 03:00 Europe/Prague in summer, 02:00 in winter.
-    - cron: "0 1 * * *"
   push:
     branches:
       - "main"

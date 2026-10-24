@@ -6,7 +6,8 @@ path.
 
 ## Release model
 
-- A nightly or manually dispatched run queries published, non-prerelease
+- Upstream is reconciled by hand every few months; nothing syncs on a
+  schedule. A manually dispatched run queries published, non-prerelease
   `karakeep-app/karakeep` releases whose tags exactly match `vX.Y.Z`.
 - A clean upstream release is merged into `main`, validated, and published with
   the bare upstream version. For example, `v0.33.0` becomes fork release
@@ -76,10 +77,10 @@ git merge <upstream-vX.Y.Z-tag>
 git push origin main
 ```
 
-Push the resolved merge without `[release]`, then let the following scheduled
-run—or a manual workflow dispatch—publish the bare upstream version. Adding
-`[release]` instead intentionally publishes it as a fourth-component personal
-release, and the following mirror run treats that bare version as superseded.
+Push the resolved merge with `[release]` to publish it as a fourth-component
+personal release. Pushing it without the marker accumulates the merge on `main`
+without building anything; a manual workflow dispatch would then publish the
+bare upstream version instead.
 
 If a run fails after moving an image tag but before creating the GitHub release,
 rerun the workflow. It will verify and reuse the immutable digest, then repair
@@ -88,8 +89,9 @@ different source.
 
 ## One-time GitHub and Coolify setup
 
-1. In the fork's Actions settings, keep `CI`, `Sync, Build, and Release Fork`,
-   and `Keep Fork Release Schedule Active` enabled.
+1. In the fork's Actions settings, keep `CI` and `Sync, Build, and Release
+   Fork` enabled. `Keep Fork Release Schedule Active` stays disabled: it only
+   existed to stop GitHub retiring the nightly cron, which no longer exists.
 2. Disable upstream artifact-publishing workflows in the GitHub UI:
    `Build and Push Docker`, the Android/iOS/extension release builds, and the
    CLI/SDK/MCP npm publishing workflows. Keep their files unchanged so upstream
