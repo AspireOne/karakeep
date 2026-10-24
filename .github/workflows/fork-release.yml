@@ -409,6 +409,17 @@ jobs:
             exit 1
           fi
 
+      # The e2e suite drives a real browser for its tests/web cases, so the
+      # Chromium that Playwright expects has to be present. Upstream's ci.yml
+      # installs it too; this workflow is fork-only and needs its own copy.
+      - name: Install Playwright Chromium
+        if: >-
+          steps.release.outputs.proceed == 'true' &&
+          steps.complete.outputs.done != 'true' &&
+          steps.complete.outputs.immutable_digest == ''
+        working-directory: packages/e2e_tests
+        run: pnpm exec playwright install --with-deps chromium
+
       - name: Run end-to-end tests
         if: >-
           steps.release.outputs.proceed == 'true' &&
