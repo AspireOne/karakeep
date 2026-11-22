@@ -35,7 +35,9 @@ jobs:
     if: >-
       github.event_name != 'push' ||
       contains(github.event.head_commit.message, '[release]')
-    runs-on: ubuntu-latest
+    # Playwright 1.59 does not support Ubuntu 26.04 yet; pin the release
+    # environment to the same runner as CI's browser tests.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out release source
         uses: actions/checkout@v4.3.1
