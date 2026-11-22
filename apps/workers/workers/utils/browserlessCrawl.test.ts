@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   validateUrl: vi.fn(),
 }));
 
-vi.mock("network", () => ({
+vi.mock("../../network", () => ({
   validateUrl: mocks.validateUrl,
 }));
 
@@ -218,6 +218,27 @@ describe("crawlPageWithBrowserless", () => {
     const result = await run(true);
 
     expect(result?.pdf).toEqual(Buffer.from("%PDF-test"));
+  });
+
+  it("honors offline-copy capture exclusions without paying for a live session", async () => {
+    mocks.storeScreenshot = true;
+    mocks.storePdf = true;
+    const result = await crawlPageWithBrowserless(
+      TARGET_URL,
+      true,
+      new AbortController().signal,
+      log,
+      { skipScreenshot: true, skipPdf: true },
+    );
+    expect(result).toMatchObject({
+      htmlContent: UNBLOCKED_HTML,
+      screenshot: undefined,
+      pdf: undefined,
+    });
+    expect(chromium.connectOverCDP).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      body: expect.stringContaining('"browserWSEndpoint":false'),
+    });
   });
 
   it("keeps valid html when the provider withholds the live session", async () => {

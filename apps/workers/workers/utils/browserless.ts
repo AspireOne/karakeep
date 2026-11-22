@@ -2,10 +2,10 @@
 // the local crawler could not get past, used only for high-confidence
 // Cloudflare challenges (see isCloudflareChallenge) so ordinary 403/429/5xx
 // responses never spend units.
-import { validateUrl } from "network";
+import { validateUrl } from "../../network";
 // patchright is the Playwright fork the rest of the crawler drives Chrome with.
 import { chromium } from "patchright";
-import { abortRace, raceWith, timeoutRace } from "utils";
+import { abortRace, raceWith, timeoutRace } from "../../utils";
 import { z } from "zod";
 
 import { setSpanAttributes } from "@karakeep/shared-server";
@@ -347,6 +347,10 @@ export async function crawlPageWithBrowserless(
   forceStorePdf: boolean,
   abortSignal: AbortSignal,
   log: BrowserlessCrawlLogger,
+  {
+    skipScreenshot = false,
+    skipPdf = false,
+  }: { skipScreenshot?: boolean; skipPdf?: boolean } = {},
 ): Promise<BrowserlessCrawlResult | undefined> {
   const token = serverConfig.crawler.browserlessToken;
   if (!token) {
@@ -368,8 +372,10 @@ export async function crawlPageWithBrowserless(
   );
 
   try {
-    const capturePdf = serverConfig.crawler.storePdf || forceStorePdf;
-    const captureScreenshot = serverConfig.crawler.storeScreenshot;
+    const capturePdf =
+      !skipPdf && (serverConfig.crawler.storePdf || forceStorePdf);
+    const captureScreenshot =
+      !skipScreenshot && serverConfig.crawler.storeScreenshot;
     const captureAssets = capturePdf || captureScreenshot;
     const unblocked = await requestBrowserlessUnblock(
       publicTarget.url.toString(),
