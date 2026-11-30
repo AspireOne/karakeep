@@ -26,7 +26,6 @@ import type { MimeBuffer } from "data-uri-to-buffer";
 import { and, eq, sql } from "drizzle-orm";
 
 import type { AssetMetadata, ZCrawlLinkRequest } from "@karakeep/shared-server";
-import type { ZReaderViewReason } from "@karakeep/shared/types/bookmarks";
 import { db } from "@karakeep/db";
 import {
   assets,
@@ -73,7 +72,7 @@ import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 import { WebhooksService } from "@karakeep/trpc/models/webhooks.service";
 
 import type { CrawlContext, Crawler, UrlProbeResult } from "./crawler/common";
-import type { ParseSubprocessOutput } from "./utils/parseHtmlSubprocessIpc";
+import type { ParseSubprocessOutput } from "./utils/html/parseHtmlSubprocessIpc";
 import { CAPTURED_ASSETS, crawlLogger, span, traced } from "./crawler/common";
 import { localCrawler } from "./crawler/localCrawler";
 import { remoteCrawler } from "./crawler/remoteCrawler";
@@ -96,9 +95,14 @@ import {
 } from "./utils/crawlerUtils";
 import {
   extractHtmlTitle,
+  isHumanOnlyInterstitial,
   isLikelyChallengePage,
+} from "./utils/html/interstitials";
+import {
+  isDeepPathRedirectedToRoot,
   resolveMetadata,
-} from "./utils/metadataResolver";
+} from "./utils/html/metadataResolver";
+import { applyChallengePageAssessment } from "./utils/html/readerViewAssessment";
 
 const crawler: Crawler = serverConfig.sandbox.url
   ? remoteCrawler
@@ -740,7 +744,6 @@ const crawlAndParseUrl = traced(
       url: browserUrl,
       source: fetchSource,
       cloudflareChallenge,
-      parsed,
     } = result;
 
     setSpanAttributes({ "crawler.fetchSource": fetchSource });
@@ -770,7 +773,33 @@ const crawlAndParseUrl = traced(
       );
     }
 
-    // fetchPage only skips the parse for the retryable status codes above.
+    // Assets stored before the commit below are deleted if the crawl fails
+    // before it (the commit moves them out of this stack).
+    using uncommitted = new DisposableStack();
+    const deleteUnlessCommitted = <T>(
+      stored: Promise<T>,
+      assetIdOf: (stored: T) => string | undefined,
+    ) => {
+      const assetId = stored.then(assetIdOf, () => undefined);
+      uncommitted.defer(
+        () => void assetId.then((id) => silentDeleteAsset(userId, id)),
+      );
+      return stored;
+    };
+
+    // Store the screenshot and pdf while the page is being parsed.
+    const screenshotStored = deleteUnlessCommitted(
+      storeCapturedAsset(ctx, "screenshot", screenshot),
+      (asset) => asset?.assetId,
+    );
+    const pdfStored = deleteUnlessCommitted(
+      storeCapturedAsset(ctx, "pdf", pdf),
+      (asset) => asset?.assetId,
+    );
+
+    const parsed = await raceWith(result.parsed, abortRace(abortSignal));
+    abortSignal.throwIfAborted();
+    // fetchPage only skips the parse for the retryable crawl results above.
     if (!parsed) {
       throw new Error(`[Crawler][${jobId}] The page wasn't parsed`);
     }
@@ -797,6 +826,10 @@ const crawlAndParseUrl = traced(
     const renderBlocked =
       shouldRetryCrawlResult(statusCode, cloudflareChallenge) ||
       renderIsChallengePage;
+    const renderRedirectedToRoot = isDeepPathRedirectedToRoot(
+      ctx.url,
+      browserUrl,
+    );
     addLogFields<"crawlerWorker.run">({
       "crawler.render_blocked": renderBlocked,
     });
@@ -804,14 +837,20 @@ const crawlAndParseUrl = traced(
       log.info(
         `The rendered page looks blocked (status ${statusCode}); preferring preflight probe metadata.`,
       );
+    } else if (renderRedirectedToRoot && probeMetadata) {
+      log.info(
+        `The rendered page redirected to the site root; preferring preflight probe metadata.`,
+      );
     }
-    const meta = resolveMetadata(renderMeta, probeMetadata, renderBlocked);
-    const readerViewReasons: ZReaderViewReason[] | null = readerViewAssessment
-      ? renderIsChallengePage &&
-        !readerViewAssessment.reasons.includes("challenge_page")
-        ? [...readerViewAssessment.reasons, "challenge_page"]
-        : readerViewAssessment.reasons
-      : null;
+    const meta = resolveMetadata(
+      renderMeta,
+      probeMetadata,
+      renderBlocked || renderRedirectedToRoot,
+    );
+    const finalReaderViewAssessment = applyChallengePageAssessment(
+      readerViewAssessment,
+      renderIsChallengePage,
+    );
 
     const parseDate = (date: string | null | undefined) => {
       if (!date) {
@@ -842,38 +881,35 @@ const crawlAndParseUrl = traced(
 
     let readableContent = parsedReadableContent;
 
-    const screenshotAssetInfo = await raceWith(
-      storeCapturedAsset(ctx, "screenshot", screenshot),
-      abortRace(abortSignal),
-    );
+    const [screenshotAssetInfo, pdfAssetInfo, htmlContentAssetInfo, banner] =
+      await raceWith(
+        Promise.all([
+          screenshotStored,
+          pdfStored,
+          deleteUnlessCommitted(
+            storeHtmlContent(ctx, readableContent?.content),
+            (html) => (html.result === "stored" ? html.assetId : undefined),
+          ),
+          meta.image && serverConfig.crawler.downloadBannerImage
+            ? deleteUnlessCommitted(
+                downloadAndStoreBanner(ctx, meta.image),
+                (asset) => asset?.assetId,
+              )
+            : null,
+        ]),
+        abortRace(abortSignal),
+      );
     abortSignal.throwIfAborted();
-
-    const pdfAssetInfo = await raceWith(
-      storeCapturedAsset(ctx, "pdf", pdf),
-      abortRace(abortSignal),
-    );
-    abortSignal.throwIfAborted();
-
-    const htmlContentAssetInfo = await storeHtmlContent(
-      ctx,
-      readableContent?.content,
-    );
-    abortSignal.throwIfAborted();
-    let imageAssetInfo: DBAssetType | null = null;
-    if (meta.image && serverConfig.crawler.downloadBannerImage) {
-      const banner = await downloadAndStoreBanner(ctx, meta.image);
-      if (banner) {
-        imageAssetInfo = {
+    const imageAssetInfo: DBAssetType | null = banner
+      ? {
           id: banner.assetId,
           bookmarkId,
           userId,
           assetType: AssetTypes.LINK_BANNER_IMAGE,
           contentType: banner.contentType,
           size: banner.size,
-        };
-      }
-    }
-    abortSignal.throwIfAborted();
+        }
+      : null;
 
     // Phase 2: Write content and asset references.
     // TODO(important): Restrict the size of content to store
@@ -893,11 +929,11 @@ const crawlAndParseUrl = traced(
             htmlContentAssetInfo.result === "stored"
               ? htmlContentAssetInfo.assetId
               : null,
-          readerViewStatus: readerViewAssessment?.status ?? null,
-          readerViewScore: readerViewAssessment?.score ?? null,
-          readerViewReasons,
+          readerViewStatus: finalReaderViewAssessment?.status ?? null,
+          readerViewScore: finalReaderViewAssessment?.score ?? null,
+          readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
           readerViewClassifierVersion:
-            readerViewAssessment?.classifierVersion ?? null,
+            finalReaderViewAssessment?.classifierVersion ?? null,
         })
         .where(eq(bookmarkLinks.id, bookmarkId))
         .run();
@@ -959,6 +995,8 @@ const crawlAndParseUrl = traced(
         assetIdsToDelete.push(oldAssets.contentAssetId);
       }
     });
+    // Committed: keep the new assets.
+    uncommitted.move();
 
     // Delete the old assets if any
     await Promise.all(
@@ -1048,6 +1086,9 @@ const storeOfflineCopies = traced(
       skipParse: true,
       allowBrowserlessFallback: args.allowBrowserlessFallback,
     });
+    // Nothing to parse, but a response that fails after the page has to
+    // fail the job too.
+    await raceWith(page.parsed, abortRace(abortSignal));
     abortSignal.throwIfAborted();
 
     crawlerStatusCodeCounter
@@ -1062,11 +1103,25 @@ const storeOfflineCopies = traced(
 
     // Unlike a regular crawl, there's nothing worth keeping from a blocked
     // page, and storing it would replace a good copy from an earlier capture.
+    const pageTitle = extractHtmlTitle(page.htmlContent);
+    const retryable = shouldRetryCrawlResult(
+      page.statusCode,
+      page.cloudflareChallenge,
+    );
+    if (!retryable && isHumanOnlyInterstitial(pageTitle, page.htmlContent)) {
+      // Consent walls and human-solved verification interstitials are
+      // deterministic for a given egress IP/region, so retrying won't clear
+      // them. Leave any existing offline copies untouched without burning retries.
+      log.warn(
+        `The page returned a human-only interstitial ("${pageTitle}"); skipping offline copy capture without retrying.`,
+      );
+      return;
+    }
     if (
-      shouldRetryCrawlResult(page.statusCode, page.cloudflareChallenge) ||
+      retryable ||
       isLikelyChallengePage({
         // The page isn't parsed, so read the title straight from the html.
-        title: extractHtmlTitle(page.htmlContent),
+        title: pageTitle,
         htmlContent: page.htmlContent,
       })
     ) {

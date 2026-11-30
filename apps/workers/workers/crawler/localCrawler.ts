@@ -67,8 +67,9 @@ import {
   shouldRetryCrawlStatusCode,
   truncateUrl,
 } from "../utils/crawlerUtils";
-import { isLikelyChallengePage } from "../utils/metadataResolver";
-import { runParseSubprocess } from "../utils/parseSubprocess";
+import { decodeHtml } from "./decodeHtml";
+import { isLikelyChallengePage } from "../utils/html/interstitials";
+import { runParseSubprocess } from "../utils/html/parseSubprocess";
 import { installRedirectGuard } from "../utils/redirectGuard";
 import { CAPTURED_ASSETS, span, traced } from "./common";
 
@@ -94,7 +95,10 @@ async function fetchPage(
   opts: FetchPageOptions,
 ): Promise<FetchedPage> {
   const page = await loadPage(ctx, opts);
-  return { ...page, parsed: await parsePage(ctx, page, opts) };
+  const parsed = parsePage(ctx, page, opts);
+  // The caller sees the failure when it awaits parsed.
+  parsed.catch(() => undefined);
+  return { ...page, parsed };
 }
 
 /**
@@ -130,7 +134,7 @@ export async function parsePage(
   ctx: CrawlContext,
   page: CrawlPageResult,
   opts: FetchPageOptions,
-): Promise<FetchedPage["parsed"]> {
+): FetchedPage["parsed"] {
   const { jobId, abortSignal, runProxy } = ctx;
   if (
     opts.skipParse ||
@@ -158,7 +162,11 @@ async function archivePage(
 ) {
   const { abortSignal, runProxy } = ctx;
   return await execa({
-    input: html,
+    // The serialized DOM is UTF-8 but may still carry the original page's
+    // <meta charset> (e.g. shift_jis), which monolith would decode it with.
+    // A BOM takes precedence over <meta>, and monolith then updates the
+    // declaration to match.
+    input: "\uFEFF" + html,
     cancelSignal: abortSignal,
     // Report failures through the result instead of throwing, so that the
     // caller can handle them and clean up the temp file.
@@ -316,7 +324,10 @@ const getContentTypeAndMetadata = traced(
     // that would regress the asset-vs-webpage routing decision.
     const metadata = (async () => {
       try {
-        const htmlContent = await response.text();
+        const htmlContent = decodeHtml(
+          new Uint8Array(await response.arrayBuffer()),
+          rawContentType,
+        );
         const { metadata: parsedMetadata } = await runParseSubprocess(
           htmlContent,
           response.url,
@@ -951,7 +962,10 @@ const plainHttpCrawlPage = traced(
     log.info(
       `Successfully fetched the content of "${truncateUrl(url)}". Status: ${response.status}, Size: ${response.size}`,
     );
-    const htmlContent = await response.text();
+    const htmlContent = decodeHtml(
+      new Uint8Array(await response.arrayBuffer()),
+      response.headers.get("content-type"),
+    );
     return {
       htmlContent,
       statusCode: response.status,

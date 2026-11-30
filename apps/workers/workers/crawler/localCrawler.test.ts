@@ -6,7 +6,9 @@ vi.mock("../../network", () => ({
   validateUrl: vi.fn(async (url: string) => ({ ok: true, url: new URL(url) })),
 }));
 vi.mock("../utils/browser", () => ({ getGlobalBrowser: () => undefined }));
-vi.mock("../utils/parseSubprocess", () => ({ runParseSubprocess: vi.fn() }));
+vi.mock("../utils/html/parseSubprocess", () => ({
+  runParseSubprocess: vi.fn(),
+}));
 vi.mock("@karakeep/shared/config", async (importOriginal) => {
   const { default: config } =
     await importOriginal<typeof import("@karakeep/shared/config")>();
@@ -26,7 +28,7 @@ vi.mock("@karakeep/shared/config", async (importOriginal) => {
 
 import type { CrawlContext } from "./common";
 import { fetchWithProxy } from "../../network";
-import { runParseSubprocess } from "../utils/parseSubprocess";
+import { runParseSubprocess } from "../utils/html/parseSubprocess";
 import { localCrawler } from "./localCrawler";
 
 const url = "https://example.com/article";
@@ -83,7 +85,9 @@ describe("Browserless through the local crawler", () => {
       htmlContent: article,
       source: "browserless",
       cloudflareChallenge: false,
-      parsed: { metadata: { title: "Article" } },
+    });
+    await expect(result.parsed).resolves.toMatchObject({
+      metadata: { title: "Article" },
     });
     expect(runParseSubprocess).toHaveBeenCalledWith(
       article,
@@ -105,8 +109,8 @@ describe("Browserless through the local crawler", () => {
       statusCode: 200,
       source: "http",
       cloudflareChallenge: true,
-      parsed: null,
     });
+    await expect(result.parsed).resolves.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
     expect(runParseSubprocess).not.toHaveBeenCalled();
   });
@@ -117,8 +121,8 @@ describe("Browserless through the local crawler", () => {
     expect(result).toMatchObject({
       htmlContent: challenge,
       cloudflareChallenge: true,
-      parsed: null,
     });
+    await expect(result.parsed).resolves.toBeNull();
   });
 
   it("never sends a URL to Browserless when browser crawling is disabled", async () => {

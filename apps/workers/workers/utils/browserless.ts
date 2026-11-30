@@ -12,7 +12,7 @@ import { setSpanAttributes } from "@karakeep/shared-server";
 import serverConfig from "@karakeep/shared/config";
 
 import { shouldRetryCrawlStatusCode, truncateUrl } from "./crawlerUtils";
-import { isLikelyChallengePage } from "./metadataResolver";
+import { isLikelyChallengePage } from "./html/interstitials";
 
 const UNBLOCK_TIMEOUT_MS = 45_000;
 const UNBLOCK_NAVIGATION_TIMEOUT_MS = 30_000;

@@ -10,7 +10,9 @@
 // /process-pdf and /read-image-text take. The remote sandbox responds with:
 //
 //   /probe-url:       multipart parts: contentType, metadata
-//   /fetch-page:      multipart parts: page, [html], [screenshot], [pdf], parsed
+//   /fetch-page:      multipart parts: page, [html], [screenshot], [pdf],
+//                     capturesEnd, parsed (capturesEnd follows the last of the
+//                     captures, the html, screenshot and pdf parts)
 //   /fetch-asset:     the file
 //   /archive-page:    the archived page
 //   /download-video:  the video, or 204 No Content when there's nothing to
@@ -45,7 +47,7 @@ import { z } from "zod";
 import {
   parseSubprocessMetadataSchema,
   parseSubprocessOutputSchema,
-} from "../utils/parseHtmlSubprocessIpc";
+} from "../utils/html/parseHtmlSubprocessIpc";
 
 export const SANDBOX_BASE_PATH = "/sandbox/v1";
 
@@ -151,6 +153,7 @@ const zJsonParts = {
     source: z.enum(["archive", "browser", "browserless", "http"]),
     cloudflareChallenge: z.boolean(),
   }),
+  capturesEnd: z.object({}),
   parsed: parseSubprocessOutputSchema.nullable(),
   pdfText: z.object({
     text: z.string(),

@@ -123,9 +123,9 @@ describe("crawler state across the remote sandbox", () => {
       source: "http",
       cloudflareChallenge: true,
       statusCode: 200,
-      parsed: null,
       htmlContent: "<title>Just a moment...</title>",
     });
+    await expect(result.parsed).resolves.toBeNull();
   });
 });
 

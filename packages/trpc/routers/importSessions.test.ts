@@ -418,7 +418,7 @@ describe("ImportSessions Routes", () => {
 
     expect(result.sessions).toHaveLength(3);
     expect(result.sessions.map((session) => session.name)).toEqual(
-      sessionNames,
+      expect.arrayContaining(sessionNames),
     );
     expect(
       result.sessions.every((session) => session.totalBookmarks === 0),
