@@ -23,6 +23,7 @@ import serverConfig from "@karakeep/shared/config";
 import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 
 import type { CustomTestContext } from "../testUtils";
+import { WRAPPED_MIN_BOOKMARKS, WRAPPED_YEAR } from "@karakeep/shared/wrapped";
 import {
   CREDENTIAL_PROVIDER_ID,
   setUserPassword,
@@ -32,6 +33,7 @@ import {
   createTestUser,
   defaultBeforeEach,
   getApiCaller,
+  getApiKeyCallerForPlainKey,
   getTestQueueMocks,
 } from "../testUtils";
 
@@ -672,6 +674,47 @@ describe("User Routes", () => {
     ).toBe(true);
   });
 
+  test<CustomTestContext>("user stats - activity in the user's timezone", async ({
+    db,
+  }) => {
+    const user = await createTestUser(db, {
+      name: "Test User",
+      email: "statstz@test.com",
+      password: "pass1234",
+    });
+    const caller = getApiCaller(db, user.id);
+    await caller.users.updateSettings({ timezone: "Asia/Tokyo" });
+
+    await db.insert(bookmarks).values(
+      [
+        // Sunday Mar 1 at 23:00 in Tokyo.
+        "2026-03-01T14:00:00Z",
+        // Monday Mar 2 at 00:30 in Tokyo.
+        "2026-03-01T15:30:00Z",
+        // Saturday Mar 7 at 12:00 in Tokyo.
+        "2026-03-07T03:00:00Z",
+      ].map((ts) => ({
+        userId: user.id,
+        type: BookmarkTypes.TEXT as const,
+        createdAt: new Date(ts),
+      })),
+    );
+
+    const { byHour, byDayOfWeek } = (await caller.users.stats())
+      .bookmarkingActivity;
+
+    expect(byHour.filter((h) => h.count > 0)).toEqual([
+      { hour: 0, count: 1 },
+      { hour: 12, count: 1 },
+      { hour: 23, count: 1 },
+    ]);
+    expect(byDayOfWeek.filter((d) => d.count > 0)).toEqual([
+      { day: 0, count: 1 },
+      { day: 1, count: 1 },
+      { day: 6, count: 1 },
+    ]);
+  });
+
   test<CustomTestContext>("bookmark counts", async ({ db }) => {
     const user1 = await createTestUser(db, {
       name: "User 1",
@@ -684,6 +727,16 @@ describe("User Routes", () => {
       password: "pass1234",
     });
     const caller = getApiCaller(db, user1.id);
+
+    // Empty account returns zeroes even when another user has bookmarks.
+    await db.insert(bookmarks).values([
+      {
+        userId: user2.id,
+        type: BookmarkTypes.LINK,
+        archived: true,
+        favourited: true,
+      },
+    ]);
 
     expect(await caller.users.bookmarkCounts()).toEqual({
       numBookmarks: 0,
@@ -702,6 +755,12 @@ describe("User Routes", () => {
         userId: user1.id,
         type: BookmarkTypes.LINK,
         archived: true,
+        favourited: false,
+      },
+      {
+        userId: user1.id,
+        type: BookmarkTypes.LINK,
+        archived: true,
         favourited: true,
       },
       {
@@ -710,18 +769,12 @@ describe("User Routes", () => {
         archived: false,
         favourited: false,
       },
-      {
-        userId: user2.id,
-        type: BookmarkTypes.LINK,
-        archived: true,
-        favourited: true,
-      },
     ]);
 
     expect(await caller.users.bookmarkCounts()).toEqual({
-      numBookmarks: 3,
+      numBookmarks: 4,
       numFavorites: 2,
-      numArchived: 1,
+      numArchived: 2,
     });
   });
 
@@ -868,6 +921,96 @@ describe("User Routes", () => {
         .from(users)
         .where(eq(users.id, oauthUser.id));
       expect(deletedUser).toHaveLength(0);
+    });
+
+    test.for([
+      { account: "OAuth", password: undefined },
+      { account: "local", password: "pass1234" },
+    ])(
+      "deleteAccount - limited API key can't delete $account account",
+      async ({ password }, context) => {
+        const { db } = context as unknown as CustomTestContext;
+        const user = await createTestUser(db, {
+          name: "Limited Key User",
+          email: "limitedkeydelete@test.com",
+          password,
+        });
+        const { key } = await getApiCaller(
+          db,
+          user.id,
+          user.email,
+        ).apiKeys.create({
+          name: "limited",
+          scopes: ["users:readwrite", "admin:users:readwrite"],
+        });
+        const caller = await getApiKeyCallerForPlainKey(db, key);
+
+        // The key still works for the other user endpoints
+        await expect(caller.users.whoami()).resolves.toMatchObject({
+          id: user.id,
+        });
+        await expect(
+          caller.users.deleteAccount({ password }),
+        ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+        expect(
+          await db.select().from(users).where(eq(users.id, user.id)),
+        ).toHaveLength(1);
+      },
+    );
+
+    // Released mobile apps delete accounts with a key they got from
+    // apiKeys.exchange without asking for scopes.
+    test<CustomTestContext>("deleteAccount - API key from the mobile sign in", async ({
+      db,
+      unauthedAPICaller,
+    }) => {
+      const user = await createTestUser(db, {
+        name: "Mobile User",
+        email: "mobiledelete@test.com",
+        password: "pass1234",
+      });
+      await db
+        .update(users)
+        .set({ emailVerified: true })
+        .where(eq(users.id, user.id));
+      const { key } = await unauthedAPICaller.apiKeys.exchange({
+        keyName: "Mobile App",
+        email: user.email,
+        password: "pass1234",
+      });
+      const caller = await getApiKeyCallerForPlainKey(db, key);
+
+      // The password is still required
+      await expect(caller.users.deleteAccount({})).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      await caller.users.deleteAccount({ password: "pass1234" });
+
+      expect(
+        await db.select().from(users).where(eq(users.id, user.id)),
+      ).toHaveLength(0);
+    });
+
+    test<CustomTestContext>("deleteAccount - full access API key of an OAuth user", async ({
+      db,
+    }) => {
+      const user = await createTestUser(db, {
+        name: "OAuth User",
+        email: "oauthfullkeydelete@test.com",
+      });
+      const { key } = await getApiCaller(
+        db,
+        user.id,
+        user.email,
+      ).apiKeys.create({ name: "full" });
+      const caller = await getApiKeyCallerForPlainKey(db, key);
+
+      await caller.users.deleteAccount({});
+
+      expect(
+        await db.select().from(users).where(eq(users.id, user.id)),
+      ).toHaveLength(0);
     });
   });
 
@@ -1061,5 +1204,164 @@ describe("User Routes", () => {
 
       expect((await caller.users.whoami()).localUser).toBe(false);
     });
+  });
+});
+
+describe("Wrapped", () => {
+  async function insertBookmarksAt(
+    db: CustomTestContext["db"],
+    userId: string,
+    timestamps: string[],
+  ) {
+    await db.insert(bookmarks).values(
+      timestamps.map((ts) => ({
+        userId,
+        type: BookmarkTypes.TEXT as const,
+        createdAt: new Date(ts),
+        archived: false,
+        favourited: false,
+      })),
+    );
+  }
+
+  test<CustomTestContext>("is only offered above the threshold", async ({
+    db,
+  }) => {
+    const user = await createTestUser(db, {
+      name: "Test User",
+      email: "wrapped-window@test.com",
+      password: "pass1234",
+    });
+    const otherUser = await createTestUser(db, {
+      name: "Other User",
+      email: "wrapped-other@test.com",
+      password: "pass1234",
+    });
+    const caller = getApiCaller(db, user.id);
+
+    // Empty account
+    expect(await caller.users.hasWrapped()).toBe(false);
+
+    // Bookmarks outside WRAPPED_YEAR or belonging to another user don't count.
+    await insertBookmarksAt(db, user.id, [
+      `${WRAPPED_YEAR - 1}-12-31T23:59:59Z`,
+      `${WRAPPED_YEAR + 1}-01-01T00:00:00Z`,
+    ]);
+    await insertBookmarksAt(
+      db,
+      otherUser.id,
+      Array.from(
+        { length: WRAPPED_MIN_BOOKMARKS },
+        (_, i) =>
+          `${WRAPPED_YEAR}-02-${String(i + 1).padStart(2, "0")}T12:00:00Z`,
+      ),
+    );
+
+    await insertBookmarksAt(
+      db,
+      user.id,
+      Array.from(
+        { length: WRAPPED_MIN_BOOKMARKS - 1 },
+        (_, i) =>
+          `${WRAPPED_YEAR}-03-${String(i + 1).padStart(2, "0")}T12:00:00Z`,
+      ),
+    );
+
+    expect(await caller.users.hasWrapped()).toBe(false);
+
+    // Exactly WRAPPED_MIN_BOOKMARKS crosses the threshold.
+    await insertBookmarksAt(db, user.id, [`${WRAPPED_YEAR}-04-01T12:00:00Z`]);
+    expect(await caller.users.hasWrapped()).toBe(true);
+
+    // Well above the threshold stays true.
+    await insertBookmarksAt(
+      db,
+      user.id,
+      Array.from(
+        { length: 5 },
+        (_, i) =>
+          `${WRAPPED_YEAR}-05-${String(i + 1).padStart(2, "0")}T12:00:00Z`,
+      ),
+    );
+    expect(await caller.users.hasWrapped()).toBe(true);
+  });
+
+  test<CustomTestContext>("hasWrapped respects the user's timezone at year boundaries", async ({
+    db,
+  }) => {
+    const user = await createTestUser(db, {
+      name: "Test User",
+      email: "wrapped-has-tz@test.com",
+      password: "pass1234",
+    });
+    const caller = getApiCaller(db, user.id);
+
+    await insertBookmarksAt(db, user.id, [
+      // Jan 1 01:00 in Asia/Tokyo of WRAPPED_YEAR, but Dec 31 of WRAPPED_YEAR - 1 in UTC.
+      `${WRAPPED_YEAR - 1}-12-31T16:00:00Z`,
+      ...Array.from(
+        { length: WRAPPED_MIN_BOOKMARKS - 1 },
+        (_, i) =>
+          `${WRAPPED_YEAR}-06-${String(i + 1).padStart(2, "0")}T12:00:00Z`,
+      ),
+    ]);
+
+    expect(await caller.users.hasWrapped()).toBe(false);
+
+    await caller.users.updateSettings({ timezone: "Asia/Tokyo" });
+    expect(await caller.users.hasWrapped()).toBe(true);
+  });
+
+  test<CustomTestContext>("buckets saves by the user's timezone", async ({
+    db,
+  }) => {
+    const user = await createTestUser(db, {
+      name: "Test User",
+      email: "wrapped-tz@test.com",
+      password: "pass1234",
+    });
+    const caller = getApiCaller(db, user.id);
+    await caller.users.updateSettings({ timezone: "Asia/Tokyo" });
+
+    const Y = WRAPPED_YEAR;
+    await insertBookmarksAt(db, user.id, [
+      // Dec 31 at 20:00 in Tokyo of the previous year: not in the recap.
+      `${Y - 1}-12-31T11:00:00Z`,
+      // Jan 1 at 01:00 in Tokyo: the first save of the year.
+      `${Y - 1}-12-31T16:00:00Z`,
+      // A three day streak: Mar 1-3 in Tokyo, two saves on Mar 2.
+      `${Y}-02-28T23:30:00Z`,
+      `${Y}-03-01T22:00:00Z`,
+      `${Y}-03-02T01:00:00Z`,
+      `${Y}-03-02T16:00:00Z`,
+      // Jan 1 at 08:00 in Tokyo of the next year: not in the recap.
+      `${Y}-12-31T23:00:00Z`,
+    ]);
+
+    const stats = await caller.users.wrapped();
+
+    expect(stats.year).toBe(Y);
+    expect(stats.totalBookmarks).toBe(5);
+    expect(stats.firstBookmark?.createdAt).toEqual(
+      new Date(`${Y - 1}-12-31T16:00:00Z`),
+    );
+    expect(stats.dailyActivity).toEqual([
+      { date: `${Y}-01-01`, count: 1 },
+      { date: `${Y}-03-01`, count: 1 },
+      { date: `${Y}-03-02`, count: 2 },
+      { date: `${Y}-03-03`, count: 1 },
+    ]);
+    expect(stats.mostActiveDay).toEqual({ date: `${Y}-03-02`, count: 2 });
+    expect(stats.activeDays).toBe(4);
+    expect(stats.longestStreak).toBe(3);
+    expect(stats.monthlyActivity[0].count).toBe(1);
+    expect(stats.monthlyActivity[2].count).toBe(4);
+    expect(stats.hourlyActivity).toHaveLength(24);
+    // Tokyo wall clock: 01:00, 08:30, 07:00, 10:00, 01:00.
+    expect(stats.hourlyActivity[1]).toBe(2);
+    expect(stats.hourlyActivity[7]).toBe(1);
+    expect(stats.hourlyActivity[8]).toBe(1);
+    expect(stats.hourlyActivity[10]).toBe(1);
+    expect(stats.peakHour).toBe(1);
   });
 });

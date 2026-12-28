@@ -41,6 +41,10 @@
     {
       "name": "Feeds",
       "description": "Manage RSS feed subscriptions. Create, update, delete, and trigger fetches for RSS feeds that automatically import bookmarks."
+    },
+    {
+      "name": "Problem Reports",
+      "description": "Report problems and send feedback to the administrator of the Karakeep server."
     }
   ],
   "servers": [
@@ -1147,10 +1151,12 @@
                         "type": "boolean"
                       },
                       "note": {
-                        "type": "string"
+                        "type": "string",
+                        "maxLength": 50000
                       },
                       "summary": {
-                        "type": "string"
+                        "type": "string",
+                        "maxLength": 50000
                       },
                       "createdAt": {
                         "type": "string",
@@ -1194,6 +1200,7 @@
                           },
                           "url": {
                             "type": "string",
+                            "maxLength": 50000,
                             "format": "uri"
                           },
                           "precrawledArchiveId": {
@@ -1215,10 +1222,12 @@
                             ]
                           },
                           "text": {
-                            "type": "string"
+                            "type": "string",
+                            "maxLength": 100000
                           },
                           "sourceUrl": {
-                            "type": "string"
+                            "type": "string",
+                            "maxLength": 50000
                           }
                         },
                         "required": [
@@ -1246,10 +1255,12 @@
                             "type": "string"
                           },
                           "fileName": {
-                            "type": "string"
+                            "type": "string",
+                            "maxLength": 1000
                           },
                           "sourceUrl": {
-                            "type": "string"
+                            "type": "string",
+                            "maxLength": 50000
                           }
                         },
                         "required": [
@@ -1621,10 +1632,12 @@
                   },
                   "summary": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 50000
                   },
                   "note": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 50000
                   },
                   "title": {
                     "type": "string",
@@ -1637,19 +1650,23 @@
                   },
                   "url": {
                     "type": "string",
+                    "maxLength": 50000,
                     "format": "uri"
                   },
                   "description": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 50000
                   },
                   "author": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 1000
                   },
                   "publisher": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 1000
                   },
                   "datePublished": {
                     "type": "string",
@@ -1663,11 +1680,13 @@
                   },
                   "text": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 100000
                   },
                   "assetContent": {
                     "type": "string",
-                    "nullable": true
+                    "nullable": true,
+                    "maxLength": 1000000
                   }
                 }
               }
@@ -2708,7 +2727,8 @@
                     "maxLength": 500
                   },
                   "icon": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                   },
                   "type": {
                     "type": "string",
@@ -2902,7 +2922,8 @@
                     "maxLength": 500
                   },
                   "icon": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                   },
                   "parentId": {
                     "type": "string",
@@ -3498,6 +3519,106 @@
           },
           "404": {
             "description": "Tag not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tags/{tagId}/merge": {
+      "post": {
+        "operationId": "mergeTags",
+        "description": "Merge other tags into this tag. Their bookmarks get this tag instead, and the merged tags are deleted.",
+        "summary": "Merge tags",
+        "tags": [
+          "Tags"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TagId"
+          }
+        ],
+        "requestBody": {
+          "description": "The tags to merge into this tag.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "fromTagIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "fromTagIds"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The ids of the remaining tag and of the deleted tags.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "mergedIntoTagId": {
+                      "type": "string"
+                    },
+                    "deletedTags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "mergedIntoTagId",
+                    "deletedTags"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A tag can't be merged into itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — the Bearer token is missing, invalid, or expired.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "example": "Unauthorized"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "One or more tags not found.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4339,6 +4460,9 @@
         "responses": {
           "200": {
             "description": "The asset's binary content. The Content-Type header reflects the asset's MIME type (e.g., image/png, application/pdf)."
+          },
+          "307": {
+            "description": "Temporary redirect to a presigned S3 URL when direct downloads are enabled. Follow it without forwarding Karakeep credentials."
           },
           "401": {
             "description": "Unauthorized — the Bearer token is missing, invalid, or expired.",
@@ -5528,6 +5652,163 @@
           },
           "404": {
             "description": "Feed not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/problem-reports": {
+      "post": {
+        "operationId": "submitProblemReport",
+        "description": "Report a problem or send feedback to the administrator of this Karakeep server. The report is emailed to the administrator along with the reporter's account details and a report ID that is also logged server-side. Requires problem reports to be enabled on the server.",
+        "summary": "Submit a problem report",
+        "tags": [
+          "Problem Reports"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "description": "The problem report to submit.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "category": {
+                    "type": "string",
+                    "enum": [
+                      "bug",
+                      "content",
+                      "performance",
+                      "account",
+                      "other"
+                    ]
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 5000
+                  },
+                  "diagnostics": {
+                    "type": "object",
+                    "properties": {
+                      "pageUrl": {
+                        "type": "string",
+                        "maxLength": 2000
+                      },
+                      "userAgent": {
+                        "type": "string",
+                        "maxLength": 1000
+                      },
+                      "language": {
+                        "type": "string",
+                        "maxLength": 100
+                      },
+                      "timezone": {
+                        "type": "string",
+                        "maxLength": 100
+                      },
+                      "viewport": {
+                        "type": "string",
+                        "maxLength": 50
+                      },
+                      "screen": {
+                        "type": "string",
+                        "maxLength": 50
+                      },
+                      "devicePixelRatio": {
+                        "type": "number"
+                      },
+                      "theme": {
+                        "type": "string",
+                        "maxLength": 50
+                      },
+                      "online": {
+                        "type": "boolean"
+                      },
+                      "clientTimestamp": {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      "recentErrors": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "message": {
+                              "type": "string",
+                              "maxLength": 2000
+                            },
+                            "source": {
+                              "type": "string",
+                              "maxLength": 500
+                            },
+                            "timestamp": {
+                              "type": "string",
+                              "maxLength": 64
+                            }
+                          },
+                          "required": [
+                            "message",
+                            "timestamp"
+                          ]
+                        },
+                        "maxItems": 20
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "category",
+                  "description"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The report was sent to the server administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reportId": {
+                      "type": "string",
+                      "description": "A reference ID for the report, also logged server-side."
+                    }
+                  },
+                  "required": [
+                    "reportId"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — the Bearer token is missing, invalid, or expired.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "example": "Unauthorized"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Problem reports are not enabled on this server.",
             "content": {
               "application/json": {
                 "schema": {

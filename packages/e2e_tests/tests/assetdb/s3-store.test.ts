@@ -1,4 +1,8 @@
-import { HeadObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { S3AssetStore } from "@karakeep/plugins/assetstore-s3/implementation";
@@ -9,6 +13,7 @@ import {
   createS3Store,
   createTestAssetData,
   createTestBucket,
+  createTestImageData,
 } from "./assetdb-utils";
 
 describe("S3AssetStore - S3-Specific Behaviors", () => {
@@ -24,6 +29,31 @@ describe("S3AssetStore - S3-Specific Behaviors", () => {
 
   afterEach(async () => {
     await cleanupTestBucket(s3Client, bucketName);
+  });
+
+  it("serves cached full and range reads directly from a presigned URL", async () => {
+    const { userId, assetId, content, metadata } = createTestImageData();
+    await store.saveAsset({ userId, assetId, asset: content, metadata });
+    const cacheControl = "private, max-age=31536000, immutable";
+    const url = await store.getPresignedUrl({
+      userId,
+      assetId,
+      signingDate: new Date(),
+      expiresIn: 900,
+      cacheControl,
+    });
+
+    const full = await fetch(url);
+    expect(full.status).toBe(200);
+    expect(full.headers.get("cache-control")).toBe(cacheControl);
+    expect(full.headers.get("content-type")).toBe(metadata.contentType);
+    expect(Buffer.from(await full.arrayBuffer())).toEqual(content);
+
+    const partial = await fetch(url, { headers: { Range: "bytes=1-3" } });
+    expect(partial.status).toBe(206);
+    expect(Buffer.from(await partial.arrayBuffer())).toEqual(
+      content.subarray(1, 4),
+    );
   });
 
   describe("S3 Object Structure", () => {
@@ -48,12 +78,10 @@ describe("S3AssetStore - S3-Specific Behaviors", () => {
 
       // Verify metadata is stored in S3 user-defined metadata
       expect(headResponse.Metadata).toBeDefined();
-      expect(headResponse.Metadata!["x-amz-meta-content-type"]).toBe(
-        testData.metadata.contentType,
-      );
-      expect(headResponse.Metadata!["x-amz-meta-file-name"]).toBe(
-        testData.metadata.fileName || "",
-      );
+      expect(headResponse.Metadata).toEqual({
+        "content-type": testData.metadata.contentType,
+        "file-name": testData.metadata.fileName,
+      });
 
       // Verify content type is set correctly on the S3 object
       expect(headResponse.ContentType).toBe(testData.metadata.contentType);
@@ -83,7 +111,7 @@ describe("S3AssetStore - S3-Specific Behaviors", () => {
       );
 
       // Verify null fileName are not stored in S3 metadata
-      expect(headResponse.Metadata!["x-amz-meta-file-name"]).toBeUndefined();
+      expect(headResponse.Metadata!["file-name"]).toBeUndefined();
 
       // Verify reading back gives us null fileName
       const metadata = await store.readAssetMetadata({
@@ -91,6 +119,30 @@ describe("S3AssetStore - S3-Specific Behaviors", () => {
         assetId: testData.assetId,
       });
       expect(metadata.fileName).toBeNull();
+    });
+
+    it("should read metadata of objects written with the doubled prefix", async () => {
+      const testData = createTestAssetData();
+
+      // Older versions passed already-prefixed keys, which the SDK prefixed again.
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: bucketName,
+          Key: `${testData.userId}/${testData.assetId}`,
+          Body: testData.content,
+          ContentType: testData.metadata.contentType,
+          Metadata: {
+            "x-amz-meta-content-type": testData.metadata.contentType,
+            "x-amz-meta-file-name": testData.metadata.fileName!,
+          },
+        }),
+      );
+
+      const metadata = await store.readAssetMetadata({
+        userId: testData.userId,
+        assetId: testData.assetId,
+      });
+      expect(metadata).toEqual(testData.metadata);
     });
   });
 

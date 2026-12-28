@@ -1,16 +1,16 @@
 import { useCallback, useRef, useState } from "react";
-import { Stack, useFocusEffect } from "expo-router";
+import { Stack, useFocusEffect, useRoute } from "expo-router";
 import type { SearchBarCommands } from "react-native-screens";
 import BookmarkSearchResults from "@/components/search/BookmarkSearchResults";
-import {
-  SearchModeSelector,
-  SEARCH_MODE_PLACEHOLDER_KEYS,
-} from "@/components/search/SearchModeSelector";
+import { SearchControls } from "@/components/search/SearchControls";
+import { SEARCH_MODE_PLACEHOLDER_KEYS } from "@/components/search/SearchModeSelector";
+import { useBulkSelection } from "@/lib/bulkSelection";
 import { useTranslation } from "@/lib/i18n/hooks";
 import { useBookmarkSearchState } from "@/lib/useBookmarkSearchState";
 
 export default function SearchTab() {
   const { t } = useTranslation();
+  const { key: screen } = useRoute();
   const [search, setSearch] = useState("");
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const searchBarRef = useRef<SearchBarCommands>(
@@ -20,9 +20,13 @@ export default function SearchTab() {
 
   useFocusEffect(
     useCallback(() => {
+      // Coming back from a bulk action's sheet, the keyboard would cover the bar.
+      if (useBulkSelection.getState().screen === screen) {
+        return;
+      }
       const id = setTimeout(() => searchBarRef.current?.focus(), 0);
       return () => clearTimeout(id);
-    }, []),
+    }, [screen]),
   );
 
   const handleSearchSubmit = (searchTerm: string) => {
@@ -35,6 +39,17 @@ export default function SearchTab() {
     searchBarRef.current?.blur();
   };
 
+  const handleFilterSelect = (query: string) => {
+    setSearch(query);
+    searchBarRef.current?.setText(query);
+    if (!query.endsWith(" ")) {
+      // The filter still needs a value.
+      searchBarRef.current?.focus();
+    } else if (!isSearchFocused) {
+      state.commitTerm(query);
+    }
+  };
+
   return (
     <>
       <Stack.Screen
@@ -43,7 +58,10 @@ export default function SearchTab() {
             ref: searchBarRef,
             placeholder: t(SEARCH_MODE_PLACEHOLDER_KEYS[state.searchMode]),
             onChangeText: (event) => setSearch(event.nativeEvent.text),
-            onFocus: () => setIsSearchFocused(true),
+            onFocus: () => {
+              setIsSearchFocused(true);
+              state.warmSearch();
+            },
             onBlur: () => {
               setIsSearchFocused(false);
               state.commitTerm(search);
@@ -61,10 +79,10 @@ export default function SearchTab() {
         state={state}
         onSelectHistory={handleSearchSubmit}
         header={
-          <SearchModeSelector
-            value={state.searchMode}
-            onValueChange={state.setSearchMode}
-            className="px-4"
+          <SearchControls
+            search={search}
+            onSearchChange={handleFilterSelect}
+            state={state}
           />
         }
       />

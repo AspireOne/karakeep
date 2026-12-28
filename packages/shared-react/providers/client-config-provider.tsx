@@ -22,6 +22,7 @@ export const DEFAULT_CLIENT_CONFIG: ZClientConfig = {
   },
   search: {
     semanticSearchEnabled: false,
+    warmOnFocus: false,
   },
   stripe: {
     isConfigured: false,
@@ -35,6 +36,9 @@ export const DEFAULT_CLIENT_CONFIG: ZClientConfig = {
   },
   legal: {},
   problemReports: {
+    enabled: false,
+  },
+  referrals: {
     enabled: false,
   },
   disableNewReleaseCheck: true,
@@ -90,6 +94,10 @@ export function ClientConfigProvider({
       problemReports: {
         ...DEFAULT_CLIENT_CONFIG.problemReports,
         ...value?.problemReports,
+      },
+      referrals: {
+        ...DEFAULT_CLIENT_CONFIG.referrals,
+        ...value?.referrals,
       },
     }),
     [value],

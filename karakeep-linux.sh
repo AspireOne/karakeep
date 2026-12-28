@@ -16,7 +16,7 @@ usage() {
   cat <<EOF
 This script has three functions:
 
-'install'   Installs $(app) on a clean Debian 12/Ubuntu 24.04 system.
+'install'   Installs $(app) on a clean Debian 12/13 or Ubuntu 24.04 system.
 'update'    Checks for, and installs updates for $(app) on a system that previously installed $(app) by running this script.
 'migrate'   Performs a full Hoarder ==> $(app) migration on a previous install. Also checks for updates afterwards.
 
@@ -172,11 +172,21 @@ CONFIG_DIR=/etc/karakeep
 LOG_DIR=/var/log/karakeep
 ENV_FILE=${CONFIG_DIR}/karakeep.env
 
+install_yt_dlp() {
+  local asset="yt-dlp_linux"
+  if [[ "$(uname -m)" == "aarch64" ]]; then
+    asset="yt-dlp_linux_aarch64"
+  fi
+  curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${asset}" -o /usr/bin/yt-dlp
+  chmod +x /usr/bin/yt-dlp
+}
+
 install_karakeep() {
   header
-  msg_info "$(app) installation for Debian 12/Ubuntu 24.04" && sleep 3
+  msg_info "$(app) installation for Debian 12/13 or Ubuntu 24.04" && sleep 3
   echo -e "\n"
   msg_start "Installing dependencies..."
+  $shh apt-get update
   $shh apt-get install --no-install-recommends -y \
     g++ \
     curl \
@@ -184,8 +194,9 @@ install_karakeep() {
     sudo \
     unzip \
     gnupg \
-    graphicsmagick \
-    ghostscript \
+    fonts-urw-base35 \
+    poppler-data \
+    poppler-utils \
     ca-certificates
   if [[ "$OS" == "noble" ]]; then
     $shh apt-get install -y software-properties-common
@@ -194,7 +205,7 @@ install_karakeep() {
     ln -s /usr/bin/ungoogled-chromium /usr/bin/chromium
   else
     $shh apt-get install --no-install-recommends -y chromium
-    curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/bin/yt-dlp && chmod +x /usr/bin/yt-dlp
+    install_yt_dlp
   fi
 
   curl -fsSL "https://github.com/Y2Z/monolith/releases/download/v2.11.6/monolith-cli-linux-$(uname -m)" -o /usr/bin/monolith
@@ -206,11 +217,10 @@ install_karakeep() {
   msg_start "Installing Node.js..."
   mkdir -p /etc/apt/keyrings
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
-  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_26.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
   $shh apt-get update
   $shh apt-get install -y nodejs
-  # https://github.com/karakeep-app/karakeep/issues/967
-  $shh npm install -g corepack@0.36.0
+  $shh npm install -g pnpm@11
   msg_done "Installed Node.js"
 
   msg_start "Installing $(app)${CYAN}, please wait...${CLR}"
@@ -222,7 +232,6 @@ install_karakeep() {
   curl -fsSLO "https://github.com/karakeep-app/karakeep/archive/refs/tags/v${RELEASE}.zip"
   unzip -q v"$RELEASE".zip
   mv karakeep-"$RELEASE" "$INSTALL_DIR" && cd "$APP_DIR"/web
-  corepack enable
   export NEXT_TELEMETRY_DISABLED=1
   export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="true"
   export CI="true"
@@ -423,8 +432,13 @@ update_karakeep() {
       systemctl stop karakeep-web karakeep-workers
       msg_done "Stopped services"
     fi
-    if [[ "$OS" == "bookworm" ]]; then
-      $shh yt-dlp -U
+    if [[ "$OS" != "noble" ]]; then
+      install_yt_dlp
+    fi
+    # PDF screenshots need pdftoppm, which older installs don't have.
+    if ! command -v pdftoppm >/dev/null; then
+      $shh apt-get update
+      $shh apt-get install --no-install-recommends -y fonts-urw-base35 poppler-data poppler-utils
     fi
     msg_start "Updating $(app) ${CYAN}to v${RELEASE}...${CLR}"
     sed -i "s|SERVER_VERSION=${PREV_RELEASE}|SERVER_VERSION=${RELEASE}|" "$ENV_FILE"
@@ -433,11 +447,11 @@ update_karakeep() {
     curl -fsSLO "https://github.com/karakeep-app/karakeep/archive/refs/tags/v${RELEASE}.zip"
     unzip -q v"$RELEASE".zip
     mv karakeep-"$RELEASE" "$INSTALL_DIR"
-    # https://github.com/karakeep-app/karakeep/issues/967
-    if [[ "$(corepack -v)" < "0.31.0" ]]; then
-      $shh npm install -g corepack@0.31.0
+    # Older installs got pnpm from corepack, whose shims block installing it with npm.
+    if command -v corepack >/dev/null; then
+      corepack disable
     fi
-    corepack enable
+    $shh npm install -g pnpm@11
     export NEXT_TELEMETRY_DISABLED=1
     export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="true"
     export CI="true"

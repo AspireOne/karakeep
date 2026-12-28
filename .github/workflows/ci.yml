@@ -57,6 +57,9 @@ jobs:
       - name: Format
         run: pnpm format
 
+      - name: Check configuration docs
+        run: pnpm docs:config --check
+
   typecheck:
     runs-on: ubuntu-latest
     steps:
@@ -69,9 +72,34 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
-  tests:
-    # Playwright 1.59 can't install Chromium on Ubuntu 26.04, which
-    # ubuntu-latest now points to.
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup
+        uses: $/tooling/github/setup
+
+      # Each package starts its own Vitest worker pool. Starting all eight at
+      # once can time out the first auth test on 4 vCPUs.
+      # The plugins tests aren't run, and the e2e tests have their own job.
+      - name: Unit Tests
+        run: >-
+          pnpm exec turbo run test --concurrency=3 --log-order=grouped
+          --filter=@karakeep/shared
+          --filter=@karakeep/trpc
+          --filter=@karakeep/workers
+          --filter=@karakeep/web
+          --filter=@karakeep/api
+          --filter=@karakeep/shared-server
+          --filter=@karakeep/mcp
+          --filter=@karakeep/mobile
+
+  e2e-tests:
+    # This fork uses the same GitHub-hosted runner as fork-release.yml.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.3.1
@@ -112,13 +140,13 @@ jobs:
           fi
           echo "KARAKEEP_CHROME_IMAGE=${image}:${version}-${revision}" >> "$GITHUB_ENV"
 
-      # The e2e images are built and pulled in the background while the unit
-      # tests run, and waited on right before the e2e tests.
+      # The e2e images are built and pulled in the background during the setup,
+      # and waited on right before the e2e tests.
       - name: Build E2E web image
         id: e2e-web-image
         background: true
         working-directory: packages/e2e_tests
-        run: docker compose build web web-remote sandbox
+        run: docker compose build web
 
       # The chrome image is only built when its build inputs (docker/chrome,
       # .dockerignore and its compose build definition) changed in this
@@ -148,51 +176,32 @@ jobs:
             docker compose build chrome
           fi
 
+      # Only what the e2e tests (and the browser extension build they test) need,
+      # a small part of the monorepo's dependencies.
       - name: Setup
         uses: $/tooling/github/setup
+        with:
+          install-args: --filter @karakeep/e2e_tests... --filter @karakeep/browser-extension...
 
-      - name: Shared Package Tests
-        working-directory: packages/shared
-        run: pnpm test
-
-      - name: TRPC Tests
-        working-directory: packages/trpc
-        run: pnpm test
-
-      - name: Workers Tests
-        working-directory: apps/workers
-        run: pnpm test
-
-      - name: Web Tests
-        working-directory: apps/web
-        run: pnpm test
-
-      - name: API Tests
-        working-directory: packages/api
-        run: pnpm test
-
-      - name: Shared Server Tests
-        working-directory: packages/shared-server
-        run: pnpm test
-
-      - name: MCP Tests
-        working-directory: apps/mcp
-        run: pnpm test
-
-      - name: Mobile Tests
-        working-directory: apps/mobile
-        run: pnpm test
-
-      # - name: Plugins Tests
-      #   working-directory: packages/plugins
-      #   run: pnpm test
-
+      # Without --with-deps: the runner image already has the libraries that
+      # Chromium needs. Full Chromium (not --only-shell) is required because
+      # chromium_headless_shell cannot load unpacked browser extensions.
       - name: Install Playwright Chromium
         working-directory: packages/e2e_tests
-        run: pnpm exec playwright install --with-deps chromium
+        run: pnpm exec playwright install chromium
 
-      - name: Wait for E2E images
+      - name: Wait for the E2E images
         wait: [e2e-web-image, e2e-pulled-images]
+
+      # Vitest starts the slowest test files first when it has their timings
+      # from earlier runs, and the largest files first otherwise. Each run
+      # restores the latest timings and saves its own when the job succeeds.
+      - name: Restore E2E test timings
+        uses: actions/cache@v6.1.0
+        with:
+          path: packages/e2e_tests/node_modules/.vite/vitest
+          key: vitest-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vitest-e2e-
 
       - name: E2E Tests
         working-directory: packages/e2e_tests
@@ -208,6 +217,7 @@ jobs:
           name: e2e-docker-logs-${{ github.sha }}-${{ github.run_attempt }}
           path: packages/e2e_tests/setup/docker-logs/
           retention-days: 7
+
   open-api-spec:
     runs-on: ubuntu-latest
     steps:
@@ -234,4 +244,25 @@ jobs:
             exit 1
           else
             echo "✅ Generated files are up to date!"
+          fi
+  db-migrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup
+        uses: $/tooling/github/setup
+
+      - name: Generate migrations
+        run: pnpm db:generate
+
+      - name: Check for changes
+        run: |
+          if [[ -n "$(git status --porcelain packages/db)" ]]; then
+            echo "Error: packages/db/schema.ts has changes without a migration."
+            echo "Run: pnpm db:generate --name <description_of_change>"
+            git status --porcelain packages/db
+            exit 1
           fi

@@ -45,25 +45,19 @@ const parsed = {
   readerViewAssessment: null,
 };
 
+const page = {
+  statusCode: 200,
+  url: "https://example.com/",
+  source: "browser",
+  cloudflareChallenge: false,
+} as const;
 const writer = new MultipartWriter();
-const body = Buffer.concat([
-  writer.start(),
-  writer.part(
-    jsonPart("page", {
-      statusCode: 200,
-      url: "https://example.com/",
-      source: "browser",
-      cloudflareChallenge: false,
-    }),
-  ),
-  writer.part({ name: "html", contentType: "text/html", data: html }),
-  writer.part({
-    name: "screenshot",
-    contentType: "image/jpeg",
-    data: screenshot,
-  }),
-  writer.part(jsonPart("capturesEnd", {})),
-  writer.part(jsonPart("parsed", parsed), { last: true }),
+const body = writer.body([
+  jsonPart("page", page),
+  { name: "html", contentType: "text/html", data: html },
+  { name: "screenshot", contentType: "image/jpeg", data: screenshot },
+  jsonPart("capturesEnd", {}),
+  jsonPart("parsed", parsed),
 ]);
 
 describe("remote sandbox protocol", () => {
@@ -78,12 +72,7 @@ describe("remote sandbox protocol", () => {
         "capturesEnd",
         "parsed",
       ]);
-      expect(readJsonPart(parts[0], "page")).toEqual({
-        statusCode: 200,
-        url: "https://example.com/",
-        source: "browser",
-        cloudflareChallenge: false,
-      });
+      expect(readJsonPart(parts[0], "page")).toEqual(page);
       expect(parts[1].text).toBe(html);
       expect(Buffer.compare(Buffer.from(parts[2].bytes), screenshot)).toBe(0);
       expect(readJsonPart(parts[3], "capturesEnd")).toEqual({});
@@ -99,11 +88,13 @@ describe("remote sandbox protocol", () => {
     const parts = readParts(responseOf(writer, stream));
     controller.enqueue(writer.start());
     controller.enqueue(
-      writer.part(
-        jsonPart("contentType", {
-          contentType: "text/html",
-          cloudflareChallenge: true,
-        }),
+      Buffer.concat(
+        writer.part(
+          jsonPart("contentType", {
+            contentType: "text/html",
+            cloudflareChallenge: true,
+          }),
+        ),
       ),
     );
     const { value } = await parts.next();
@@ -111,26 +102,18 @@ describe("remote sandbox protocol", () => {
       contentType: "text/html",
       cloudflareChallenge: true,
     });
-    controller.enqueue(writer.part(jsonPart("metadata", null), { last: true }));
+    controller.enqueue(
+      Buffer.concat(writer.part(jsonPart("metadata", null), { last: true })),
+    );
     controller.close();
     expect((await parts.next()).value?.name).toBe("metadata");
     expect((await parts.next()).done).toBe(true);
   });
 
   it("throws on an error part", async () => {
-    const failed = Buffer.concat([
-      writer.start(),
-      writer.part(
-        jsonPart("page", {
-          statusCode: 200,
-          url: "https://example.com/",
-          source: "browser",
-          cloudflareChallenge: false,
-        }),
-      ),
-      writer.part(jsonPart("error", { message: "the parse timed out" }), {
-        last: true,
-      }),
+    const failed = writer.body([
+      jsonPart("page", page),
+      jsonPart("error", { message: "the parse timed out" }),
     ]);
     await expect(
       readAll(responseOf(writer, chunked(failed, 16))),

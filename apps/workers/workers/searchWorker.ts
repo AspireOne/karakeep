@@ -66,10 +66,25 @@ async function runIndex(
   bookmarkId: string,
   batch: boolean,
 ) {
+  // Loading the content can be slow, so do it before reading everything else.
+  // Jobs for the same bookmark can run at the same time, and the one that
+  // submits its document last wins. Reading the bookmark right before that
+  // keeps an older job from overwriting newer changes.
+  const source = await db.query.bookmarks.findFirst({
+    where: eq(bookmarks.id, bookmarkId),
+    columns: { userId: true },
+    with: {
+      link: { columns: { contentAssetId: true, htmlContent: true } },
+    },
+  });
+  const linkContent = source?.link
+    ? await Bookmark.getBookmarkPlainTextContent(source.link, source.userId)
+    : null;
+
   const bookmark = await db.query.bookmarks.findFirst({
     where: eq(bookmarks.id, bookmarkId),
     with: {
-      link: true,
+      link: { columns: { htmlContent: false } },
       text: true,
       asset: true,
       tagsOnBookmarks: {
@@ -95,10 +110,7 @@ async function runIndex(
           url: bookmark.link.url,
           linkTitle: bookmark.link.title,
           description: bookmark.link.description,
-          content: await Bookmark.getBookmarkPlainTextContent(
-            bookmark.link,
-            bookmark.userId,
-          ),
+          content: linkContent,
           publisher: bookmark.link.publisher,
           author: bookmark.link.author,
           datePublished: bookmark.link.datePublished,
@@ -119,9 +131,14 @@ async function runIndex(
     tags: bookmark.tagsOnBookmarks.map((t) => t.tag.name),
   };
 
-  addLogFields<"searchWorker.run">({
-    "search.document_size": Buffer.byteLength(JSON.stringify(document), "utf8"),
-  });
+  if (serverConfig.eventLogs.enabled) {
+    addLogFields<"searchWorker.run">({
+      "search.document_size": Buffer.byteLength(
+        JSON.stringify(document),
+        "utf8",
+      ),
+    });
+  }
 
   await searchClient.addDocuments([document], { batch });
 
@@ -136,16 +153,20 @@ async function runIndex(
     logger.info(
       `[search] Bookmark ${bookmarkId} was deleted while indexing, removing it from the index ...`,
     );
-    await searchClient.deleteDocuments([bookmarkId], { batch });
+    await searchClient.deleteDocuments([bookmarkId], {
+      batch,
+      userId: bookmark.userId,
+    });
   }
 }
 
 async function runDelete(
   searchClient: SearchIndexClient,
   bookmarkId: string,
+  userId: string | undefined,
   batch: boolean,
 ) {
-  await searchClient.deleteDocuments([bookmarkId], { batch });
+  await searchClient.deleteDocuments([bookmarkId], { batch, userId });
 }
 
 async function runSearchIndexing(job: DequeuedJob<ZSearchIndexingRequest>) {
@@ -162,6 +183,12 @@ async function runSearchIndexing(job: DequeuedJob<ZSearchIndexingRequest>) {
   if (!searchClient) {
     logger.debug(
       `[search][${jobId}] Search is not configured, nothing to do now`,
+    );
+    return;
+  }
+  if (searchClient.skipsIndexing) {
+    logger.debug(
+      `[search][${jobId}] Search backend doesn't need indexing, nothing to do now`,
     );
     return;
   }
@@ -197,7 +224,7 @@ async function runSearchIndexing(job: DequeuedJob<ZSearchIndexingRequest>) {
       break;
     }
     case "delete": {
-      await runDelete(searchClient, bookmarkId, batch);
+      await runDelete(searchClient, bookmarkId, request.data.userId, batch);
       break;
     }
   }

@@ -392,6 +392,26 @@ export interface paths {
     patch: operations["updateTag"];
     trace?: never;
   };
+  "/tags/{tagId}/merge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Merge tags
+     * @description Merge other tags into this tag. Their bookmarks get this tag instead, and the merged tags are deleted.
+     */
+    post: operations["mergeTags"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/tags/{tagId}/bookmarks": {
     parameters: {
       query?: never;
@@ -778,6 +798,26 @@ export interface paths {
      * @description Trigger an immediate fetch of the RSS feed. The fetch is enqueued and processed asynchronously.
      */
     post: operations["fetchFeedNow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/problem-reports": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Submit a problem report
+     * @description Report a problem or send feedback to the administrator of this Karakeep server. The report is emailed to the administrator along with the reporter's account details and a report ID that is also logged server-side. Requires problem reports to be enabled on the server.
+     */
+    post: operations["submitProblemReport"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2589,6 +2629,66 @@ export interface operations {
       };
     };
   };
+  mergeTags: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The unique identifier of the tag. */
+        tagId: components["parameters"]["TagId"];
+      };
+      cookie?: never;
+    };
+    /** @description The tags to merge into this tag. */
+    requestBody: {
+      content: {
+        "application/json": {
+          fromTagIds: string[];
+        };
+      };
+    };
+    responses: {
+      /** @description The ids of the remaining tag and of the deleted tags. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            mergedIntoTagId: string;
+            deletedTags: string[];
+          };
+        };
+      };
+      /** @description A tag can't be merged into itself. */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Error"];
+        };
+      };
+      /** @description Unauthorized — the Bearer token is missing, invalid, or expired. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description One or more tags not found. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Error"];
+        };
+      };
+    };
+  };
   getTagBookmarks: {
     parameters: {
       query?: {
@@ -3041,6 +3141,13 @@ export interface operations {
     responses: {
       /** @description The asset's binary content. The Content-Type header reflects the asset's MIME type (e.g., image/png, application/pdf). */
       200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Temporary redirect to a presigned S3 URL when direct downloads are enabled. Follow it without forwarding Karakeep credentials. */
+      307: {
         headers: {
           [name: string]: unknown;
         };
@@ -3806,6 +3913,73 @@ export interface operations {
       };
       /** @description Feed not found. */
       404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Error"];
+        };
+      };
+    };
+  };
+  submitProblemReport: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** @description The problem report to submit. */
+    requestBody: {
+      content: {
+        "application/json": {
+          /** @enum {string} */
+          category: "bug" | "content" | "performance" | "account" | "other";
+          description: string;
+          diagnostics?: {
+            pageUrl?: string;
+            userAgent?: string;
+            language?: string;
+            timezone?: string;
+            viewport?: string;
+            screen?: string;
+            devicePixelRatio?: number;
+            theme?: string;
+            online?: boolean;
+            clientTimestamp?: string;
+            recentErrors?: {
+              message: string;
+              source?: string;
+              timestamp: string;
+            }[];
+          };
+        };
+      };
+    };
+    responses: {
+      /** @description The report was sent to the server administrator. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            /** @description A reference ID for the report, also logged server-side. */
+            reportId: string;
+          };
+        };
+      };
+      /** @description Unauthorized — the Bearer token is missing, invalid, or expired. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description Problem reports are not enabled on this server. */
+      412: {
         headers: {
           [name: string]: unknown;
         };

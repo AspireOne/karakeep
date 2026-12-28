@@ -1,4 +1,8 @@
-import { MAX_LIST_NAME_LENGTH } from "../types/lists";
+import {
+  MAX_BOOKMARK_NOTE_LENGTH,
+  MAX_BOOKMARK_TEXT_LENGTH,
+} from "../types/bookmarks";
+import { MAX_LIST_ICON_LENGTH, MAX_LIST_NAME_LENGTH } from "../types/lists";
 import { ImportSource, ParsedImportFile, parseImportFile } from "./parsers";
 
 export interface ImportCounts {
@@ -117,7 +121,7 @@ export async function importBookmarksFromFile(
         const createdList = await deps.createList({
           name: list.name.substring(0, MAX_LIST_NAME_LENGTH),
           parentId,
-          icon: list.icon ?? "📁",
+          icon: list.icon?.substring(0, MAX_LIST_ICON_LENGTH) ?? "📁",
           description: list.description,
           ...(list.type === "smart" && list.query
             ? { type: "smart", query: list.query }
@@ -135,7 +139,7 @@ export async function importBookmarksFromFile(
           const createdList = await deps.createList({
             name: list.name.substring(0, MAX_LIST_NAME_LENGTH),
             parentId: rootList.id,
-            icon: list.icon ?? "📁",
+            icon: list.icon?.substring(0, MAX_LIST_ICON_LENGTH) ?? "📁",
             description: list.description,
             ...(list.type === "smart" && list.query
               ? { type: "smart", query: list.query }
@@ -246,8 +250,8 @@ export async function importBookmarksFromFile(
       type,
       url,
       title: bookmark.title,
-      content: textContent,
-      note: bookmark.notes,
+      content: textContent?.substring(0, MAX_BOOKMARK_TEXT_LENGTH),
+      note: bookmark.notes?.substring(0, MAX_BOOKMARK_NOTE_LENGTH),
       tags: bookmark.tags ?? [],
       listIds,
       sourceAddedAt: bookmark.addDate

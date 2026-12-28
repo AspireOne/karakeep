@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
+import { BREAKPOINTS } from "@/lib/breakpoints";
 import KeyboardShortcutsDialog from "@/components/dashboard/KeyboardShortcutsDialog";
 import NoBookmarksBanner from "@/components/dashboard/bookmarks/NoBookmarksBanner";
 import { ActionButton } from "@/components/ui/action-button";
@@ -12,16 +13,15 @@ import {
   bookmarkLayoutSwitch,
   useBookmarkLayout,
   useGridColumns,
-} from "@/lib/userLocalSettings/bookmarksLayout";
+} from "@/lib/userLocalSettings/UserLocalSettingsProvider";
 import { cn } from "@/lib/utils";
-import tailwindConfig from "@/tailwind.config";
 import { Slot } from "@radix-ui/react-slot";
 import { ErrorBoundary } from "react-error-boundary";
 import { useInView } from "react-intersection-observer";
 import Masonry from "react-masonry-css";
-import resolveConfig from "tailwindcss/resolveConfig";
 
 import type { ZBookmark } from "@karakeep/shared/types/bookmarks";
+import { useBookmarkGridContext } from "@karakeep/shared-react/hooks/bookmark-grid-context";
 import { useBookmarkListContext } from "@karakeep/shared-react/hooks/bookmark-list-context";
 
 import BookmarkCard from "./BookmarkCard";
@@ -75,8 +75,6 @@ const BookmarkGridItem = memo(function BookmarkGridItem({
 });
 
 function getBreakpointConfig(userColumns: number) {
-  const fullConfig = resolveConfig(tailwindConfig);
-
   const breakpointColumnsObj: { [key: number]: number; default: number } = {
     default: userColumns,
   };
@@ -86,18 +84,14 @@ function getBreakpointConfig(userColumns: number) {
   const mdColumns = Math.max(1, Math.min(userColumns, 2));
   const smColumns = 1;
 
-  breakpointColumnsObj[parseInt(fullConfig.theme.screens.lg)] = lgColumns;
-  breakpointColumnsObj[parseInt(fullConfig.theme.screens.md)] = mdColumns;
-  breakpointColumnsObj[parseInt(fullConfig.theme.screens.sm)] = smColumns;
+  breakpointColumnsObj[BREAKPOINTS.lg] = lgColumns;
+  breakpointColumnsObj[BREAKPOINTS.md] = mdColumns;
+  breakpointColumnsObj[BREAKPOINTS.sm] = smColumns;
   return breakpointColumnsObj;
 }
 
 function getColumnsForViewport(userColumns: number, viewportWidth: number) {
-  const fullConfig = resolveConfig(tailwindConfig);
-  const screens = fullConfig.theme.screens;
-  const lg = parseInt(screens.lg);
-  const md = parseInt(screens.md);
-  const sm = parseInt(screens.sm);
+  const { lg, md, sm } = BREAKPOINTS;
 
   if (viewportWidth <= sm) {
     return 1;
@@ -143,41 +137,26 @@ function useActiveGridColumns(userColumns: number) {
   return activeColumns;
 }
 
-export default function BookmarksGrid({
+function BookmarkGridKeyboardController({
   bookmarks,
-  hasNextPage = false,
-  fetchNextPage = () => ({}),
-  isFetchingNextPage = false,
-  showEditorCard = false,
-  isSearch = false,
+  isListLayout,
+  gridColumns,
+  hasNextPage,
+  isFetchingNextPage,
+  fetchNextPage,
+  includeDeleteDialog,
 }: {
   bookmarks: ZBookmark[];
-  showEditorCard?: boolean;
-  isSearch?: boolean;
-  hasNextPage?: boolean;
-  isFetchingNextPage?: boolean;
-  fetchNextPage?: () => void;
+  isListLayout: boolean;
+  gridColumns: number;
+  hasNextPage: boolean;
+  isFetchingNextPage: boolean;
+  fetchNextPage: () => void;
+  includeDeleteDialog: boolean;
 }) {
   const { t } = useTranslation();
-  const layout = useBookmarkLayout();
-  const gridColumns = useGridColumns();
   const activeGridColumns = useActiveGridColumns(gridColumns);
-  const setVisibleBookmarks = useBulkActionsStore(
-    (state) => state.setVisibleBookmarks,
-  );
-  const setListContext = useBulkActionsStore((state) => state.setListContext);
-  const setInBookmarkGrid = useInBookmarkGridStore(
-    (state) => state.setInBookmarkGrid,
-  );
-  const withinListContext = useBookmarkListContext();
-  const breakpointConfig = useMemo(
-    () => getBreakpointConfig(gridColumns),
-    [gridColumns],
-  );
-  const { ref: loadMoreRef, inView: loadMoreButtonInView } = useInView();
-
   // For list/compact layouts, navigation is single-column
-  const isListLayout = layout === "list" || layout === "compact";
   const navColumns = isListLayout ? 1 : activeGridColumns;
 
   const {
@@ -197,6 +176,76 @@ export default function BookmarksGrid({
     fetchNextPage,
   });
 
+  return (
+    <>
+      <KeyboardShortcutsDialog
+        open={helpDialogOpen}
+        setOpen={setHelpDialogOpen}
+      />
+
+      {includeDeleteDialog && deleteDialogOpen && (
+        <ActionConfirmingDialog
+          open={deleteDialogOpen}
+          setOpen={setDeleteDialogOpen}
+          title={t("dialogs.bookmarks.delete_confirmation_title")}
+          description={
+            isBulkDelete
+              ? t("dialogs.bookmarks.bulk_delete_confirmation_description", {
+                  count: deleteCount,
+                })
+              : t("dialogs.bookmarks.delete_confirmation_description")
+          }
+          actionButton={() => (
+            <ActionButton
+              type="button"
+              variant="destructive"
+              loading={isDeletePending}
+              onClick={confirmDelete}
+            >
+              {t("actions.delete")}
+            </ActionButton>
+          )}
+        />
+      )}
+    </>
+  );
+}
+
+export default function BookmarksGrid({
+  bookmarks,
+  hasNextPage = false,
+  fetchNextPage = () => ({}),
+  isFetchingNextPage = false,
+  showEditorCard = false,
+  isSearch = false,
+}: {
+  bookmarks: ZBookmark[];
+  showEditorCard?: boolean;
+  isSearch?: boolean;
+  hasNextPage?: boolean;
+  isFetchingNextPage?: boolean;
+  fetchNextPage?: () => void;
+}) {
+  const { t } = useTranslation();
+  const layout = useBookmarkLayout();
+  const gridColumns = useGridColumns();
+  const setVisibleBookmarks = useBulkActionsStore(
+    (state) => state.setVisibleBookmarks,
+  );
+  const setListContext = useBulkActionsStore((state) => state.setListContext);
+  const setInBookmarkGrid = useInBookmarkGridStore(
+    (state) => state.setInBookmarkGrid,
+  );
+  const gridQuery = useBookmarkGridContext();
+  const withinListContext = useBookmarkListContext();
+  const breakpointConfig = useMemo(
+    () => getBreakpointConfig(gridColumns),
+    [gridColumns],
+  );
+  const { ref: loadMoreRef, inView: loadMoreButtonInView } = useInView();
+
+  const isListLayout = layout === "list" || layout === "compact";
+
   useEffect(() => {
     setVisibleBookmarks(bookmarks);
     setListContext(withinListContext);
@@ -208,11 +257,11 @@ export default function BookmarksGrid({
   }, [bookmarks, setListContext, setVisibleBookmarks, withinListContext]);
 
   useEffect(() => {
-    setInBookmarkGrid(true);
+    setInBookmarkGrid(true, gridQuery);
     return () => {
       setInBookmarkGrid(false);
     };
-  }, [setInBookmarkGrid]);
+  }, [setInBookmarkGrid, gridQuery]);
 
   useEffect(() => {
     if (loadMoreButtonInView && hasNextPage && !isFetchingNextPage) {
@@ -224,9 +273,14 @@ export default function BookmarksGrid({
     return (
       <>
         <NoBookmarksBanner isSearch={isSearch} />
-        <KeyboardShortcutsDialog
-          open={helpDialogOpen}
-          setOpen={setHelpDialogOpen}
+        <BookmarkGridKeyboardController
+          bookmarks={bookmarks}
+          isListLayout={isListLayout}
+          gridColumns={gridColumns}
+          hasNextPage={hasNextPage}
+          isFetchingNextPage={isFetchingNextPage}
+          fetchNextPage={fetchNextPage}
+          includeDeleteDialog={false}
         />
       </>
     );
@@ -280,32 +334,14 @@ export default function BookmarksGrid({
         </div>
       )}
 
-      <KeyboardShortcutsDialog
-        open={helpDialogOpen}
-        setOpen={setHelpDialogOpen}
-      />
-
-      <ActionConfirmingDialog
-        open={deleteDialogOpen}
-        setOpen={setDeleteDialogOpen}
-        title={t("dialogs.bookmarks.delete_confirmation_title")}
-        description={
-          isBulkDelete
-            ? t("dialogs.bookmarks.bulk_delete_confirmation_description", {
-                count: deleteCount,
-              })
-            : t("dialogs.bookmarks.delete_confirmation_description")
-        }
-        actionButton={() => (
-          <ActionButton
-            type="button"
-            variant="destructive"
-            loading={isDeletePending}
-            onClick={confirmDelete}
-          >
-            {t("actions.delete")}
-          </ActionButton>
-        )}
+      <BookmarkGridKeyboardController
+        bookmarks={bookmarks}
+        isListLayout={isListLayout}
+        gridColumns={gridColumns}
+        hasNextPage={hasNextPage}
+        isFetchingNextPage={isFetchingNextPage}
+        fetchNextPage={fetchNextPage}
+        includeDeleteDialog={true}
       />
     </>
   );

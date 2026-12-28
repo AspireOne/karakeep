@@ -6,20 +6,15 @@ export const reddit: SiteAdapter = {
   id: "reddit",
   matches: (hostname) => REDDIT_HOST_PATTERN.test(hostname),
 
-  metascraper: {
-    // metascraper-date still wins dates; the post's JSON API wins the rest.
-    "after-date": async () => {
-      const { default: metascraperReddit } = await import("./metascraper");
-      return [metascraperReddit()];
-    },
-  },
+  metadata: async () => (await import("./metadata")).redditMetadataRules,
 
   provideContent: async (url) => {
-    const { getRedditPostContent } = await import("./metascraper");
+    const { getRedditPostContent } = await import("./metadata");
     return await getRedditPostContent(url);
   },
 
   humanOnlyInterstitials: {
     titles: ["reddit - prove your humanity"],
+    bodyMarkers: ["log in to use old reddit"],
   },
 };

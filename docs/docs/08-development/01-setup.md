@@ -1,3 +1,7 @@
+---
+description: Set up a local Karakeep development environment and run the web app, background workers, mobile app, and browser extension from source.
+---
+
 # Setup
 
 ## Quick Start
@@ -30,30 +34,22 @@ Alternatively, you can use Docker Compose to run the full stack in containers â€
 
 ## Manual Setup
 
-Karakeep uses `node` version 24. To install it, you can use `nvm` [^1]
+Karakeep uses `node` version 26. To install it, you can use `nvm` [^1]
 
 ```
-$ nvm install 24
+$ nvm install 26
 ```
 
 Verify node version using this command:
 ```
 $ node --version
-v24.0.0
+v26.0.0
 ```
 
-Karakeep also makes use of `corepack`[^2]. If you have `node` installed, then `corepack` should already be
-installed on your machine, and you don't need to do anything. To verify the `corepack` is installed run:
+Install `pnpm` with npm. It switches itself to the version the repository pins in `package.json`:
 
 ```
-$ command -v corepack
-/home/<user>/.nvm/versions/node/v22.14.0/bin/corepack
-```
-
-To enable `corepack` run the following command:
-
-```
-$ corepack enable
+$ npm install -g pnpm
 ```
 
 Then, from the root of the repository, install the packages and dependencies using:
@@ -88,7 +84,7 @@ You can now continue with the rest of this documentation.
 - The most important env variables to set are:
   - `DATA_DIR`: Where the database and assets will be stored. This is the only required env variable. You can use an absolute path so that all apps point to the same dir.
   - `NEXTAUTH_SECRET`: Random string used to secure authentication cookies and tokens. Generate one with `openssl rand -base64 36`. Logging in will not work if this is missing!
-  - `MEILI_ADDR`: If not set, search will be disabled. You can set it to `http://127.0.0.1:7700` if you run meilisearch using the command below.
+  - `MEILI_ADDR`: If not set, search falls back to a basic search over titles, URLs, link descriptions, notes, summaries, text bookmarks, file names and tags. You can set it to `http://127.0.0.1:7700` if you run meilisearch using the command below.
   - `OPENAI_API_KEY`: If you want to enable auto tag inference in the dev env.
 - run `pnpm run db:migrate` in the root of the repo to set up the database.
 
@@ -109,7 +105,7 @@ The worker app will automatically start headless chrome on startup for crawling 
 - Run `pnpm web` in the root of the repo.
 - Go to `http://localhost:3000`.
 
-> NOTE: The web app kinda works without any dependencies. However, search won't work unless meilisearch is running. Also, new items added won't get crawled/indexed unless workers are running.
+> NOTE: The web app kinda works without any dependencies. However, search only covers titles, URLs, link descriptions, notes, summaries, text bookmarks, file names and tags unless meilisearch is running. Also, new items added won't get crawled/indexed unless workers are running.
 
 ### Workers
 
@@ -240,6 +236,3 @@ You can override the default `/data` mount by editing `DATA_DIR` in `.env` and b
 
 [^1]: [nvm](https://github.com/nvm-sh/nvm) is a node version manager. You can install it following [these
 instructions](https://github.com/nvm-sh/nvm?tab=readme-ov-file#installing-and-updating).
-
-[^2]: [corepack](https://nodejs.org/api/corepack.html) is an experimental tool to help with managing versions of your
-package managers.

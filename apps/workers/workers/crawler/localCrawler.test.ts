@@ -79,6 +79,19 @@ describe("Browserless through the local crawler", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it("keeps a 200 challenge hint without treating its metadata as a clean fallback", async () => {
+    vi.mocked(fetchWithProxy).mockResolvedValueOnce(
+      new FetchResponse("<title>Example</title>", {
+        status: 200,
+        headers: { "cf-mitigated": "challenge", "content-type": "text/html" },
+      }),
+    );
+    const probe = await localCrawler.getContentTypeAndMetadata(ctx);
+    expect(probe.cloudflareChallenge).toBe(true);
+    await expect(probe.metadata).resolves.toBeNull();
+    expect(runParseSubprocess).not.toHaveBeenCalled();
+  });
+
   it("parses the unblocked page through the normal fetch-and-parse path", async () => {
     const result = await localCrawler.fetchPage(ctx, opts);
     expect(result).toMatchObject({

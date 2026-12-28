@@ -42,6 +42,7 @@ import {
   List,
   Rss,
   Smartphone,
+  Sparkles,
   Star,
   Tag,
   Upload,
@@ -51,20 +52,14 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { z } from "zod";
 
-import type { AssetTypes } from "@karakeep/db/schema";
+import type { AssetTypes } from "@karakeep/shared/types/assets";
 import { useTRPC } from "@karakeep/shared-react/trpc";
 import { zBookmarkSourceSchema } from "@karakeep/shared/types/bookmarks";
-import { mapDBAssetTypeToUserType } from "@karakeep/trpc/lib/attachments";
+import { mapDBAssetTypeToUserType } from "@karakeep/shared/utils/assetUtils";
+import { formatBytes } from "@karakeep/shared/utils/formatBytes";
+import { WRAPPED_YEAR } from "@karakeep/shared/wrapped";
 
 type BookmarkSource = z.infer<typeof zBookmarkSourceSchema>;
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
-}
 
 function formatNumber(num: number): string {
   if (num >= 1000000) {
@@ -362,6 +357,7 @@ export default function StatsPage() {
   const { t, i18n } = useTranslation();
   const { data: stats, isLoading } = useQuery(api.users.stats.queryOptions());
   const { data: userSettings } = useQuery(api.users.settings.queryOptions());
+  const { data: hasWrapped } = useQuery(api.users.hasWrapped.queryOptions());
 
   if (isLoading) {
     return (
@@ -473,6 +469,16 @@ export default function StatsPage() {
     <SettingsPage
       title={t("settings.stats.usage_statistics")}
       description={t("settings.stats.insights_description")}
+      action={
+        hasWrapped ? (
+          <Button asChild>
+            <NextLink href="/dashboard/wrapped">
+              <Sparkles />
+              {t("wrapped.view", { year: WRAPPED_YEAR })}
+            </NextLink>
+          </Button>
+        ) : undefined
+      }
     >
       {/* Overview Stats */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -480,7 +486,7 @@ export default function StatsPage() {
           label={t("settings.stats.overview.total_bookmarks")}
           value={formatNumber(stats.numBookmarks)}
           icon={Bookmark}
-          href="/dashboard/bookmarks"
+          href="/dashboard"
         />
         <StatTile
           label={t("settings.stats.overview.favorites")}

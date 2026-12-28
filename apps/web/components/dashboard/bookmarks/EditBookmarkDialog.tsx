@@ -1,8 +1,9 @@
+import type { UseFormReturn } from "react-hook-form";
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { z } from "zod";
 import { ActionButton } from "@/components/ui/action-button";
 import { Button } from "@/components/ui/button";
-import { Calendar } from "@/components/ui/calendar";
 import {
   Dialog,
   DialogContent,
@@ -55,6 +56,12 @@ const formSchema = zUpdateBookmarksRequestSchema.extend({
   dateModified: z.date().nullish(),
 });
 type BookmarkFormValues = z.infer<typeof formSchema>;
+const validateForm = zodResolver(formSchema);
+
+// Only needed once a date picker is opened
+const Calendar = dynamic(() =>
+  import("@/components/ui/calendar").then((m) => m.Calendar),
+);
 
 // As far back as these dates can be set
 const CALENDAR_START_MONTH = new Date(1900, 0);
@@ -118,10 +125,22 @@ export function EditBookmarkDialog({
     assetContent: assetContent ?? undefined,
   });
 
-  const form = useForm<BookmarkFormValues>({
-    resolver: zodResolver(formSchema),
+  const form: UseFormReturn<BookmarkFormValues> = useForm<BookmarkFormValues>({
+    // Only validate and submit what was edited: crawled metadata, AI summaries
+    // and extracted text can be longer than what the API accepts, and that
+    // shouldn't block editing the other fields.
+    resolver: (values, context, options) => {
+      const { bookmarkId, ...fields } = values;
+      const edited = Object.fromEntries(
+        Object.entries(fields).filter(
+          ([name]) => dirtyFields[name as keyof BookmarkFormValues],
+        ),
+      );
+      return validateForm({ bookmarkId, ...edited }, context, options);
+    },
     defaultValues: bookmarkToDefault(bookmark),
   });
+  const { dirtyFields } = form.formState;
 
   const { mutate: updateBookmarkMutate, isPending: isUpdatingBookmark } =
     useUpdateBookmark({
@@ -142,12 +161,7 @@ export function EditBookmarkDialog({
     });
 
   function onSubmit(values: BookmarkFormValues) {
-    // Ensure optional fields that are empty strings are sent as null/undefined if appropriate
-    const payload = {
-      ...values,
-      title: values.title ?? null,
-    };
-    updateBookmarkMutate(payload);
+    updateBookmarkMutate(values);
   }
 
   // Reset form only when dialog is initially opened to preserve unsaved changes
@@ -158,7 +172,7 @@ export function EditBookmarkDialog({
   // Update assetContent field when it's loaded
   React.useEffect(() => {
     if (assetContent && bookmark.content.type === BookmarkTypes.ASSET) {
-      form.setValue("assetContent", assetContent);
+      form.resetField("assetContent", { defaultValue: assetContent });
     }
   }, [assetContent, bookmark.content.type, form]);
 

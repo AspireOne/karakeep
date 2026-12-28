@@ -9,8 +9,13 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
-import type { AssetMetadata, AssetStore } from "@karakeep/shared/assetdb";
+import type {
+  AssetMetadata,
+  AssetStore,
+  PresignedAssetRequest,
+} from "@karakeep/shared/assetdb";
 import { SUPPORTED_ASSET_TYPES } from "@karakeep/shared/assetdb";
 import logger from "@karakeep/shared/logger";
 
@@ -24,14 +29,33 @@ export class S3AssetStore implements AssetStore {
     return `${userId}/${assetId}`;
   }
 
+  async getPresignedUrl({
+    userId,
+    assetId,
+    signingDate,
+    expiresIn,
+    cacheControl,
+    contentDisposition,
+  }: PresignedAssetRequest) {
+    return getSignedUrl(
+      this.s3Client,
+      new GetObjectCommand({
+        Bucket: this.bucketName,
+        Key: this.getAssetKey(userId, assetId),
+        ResponseCacheControl: cacheControl,
+        ResponseContentDisposition: contentDisposition,
+      }),
+      { signingDate, expiresIn },
+    );
+  }
+
+  // The SDK adds the "x-amz-meta-" header prefix itself.
   private metadataToS3Metadata(
     metadata: AssetMetadata,
   ): Record<string, string> {
     return {
-      ...(metadata.fileName
-        ? { "x-amz-meta-file-name": metadata.fileName }
-        : {}),
-      "x-amz-meta-content-type": metadata.contentType,
+      ...(metadata.fileName ? { "file-name": metadata.fileName } : {}),
+      "content-type": metadata.contentType,
     };
   }
 
@@ -42,9 +66,14 @@ export class S3AssetStore implements AssetStore {
       throw new Error("No metadata found in S3 object");
     }
 
+    // Objects written before the prefix fix carry the prefix twice.
     return {
-      contentType: s3Metadata["x-amz-meta-content-type"] || "",
-      fileName: s3Metadata["x-amz-meta-file-name"] ?? null,
+      contentType:
+        s3Metadata["content-type"] ||
+        s3Metadata["x-amz-meta-content-type"] ||
+        "",
+      fileName:
+        s3Metadata["file-name"] ?? s3Metadata["x-amz-meta-file-name"] ?? null,
     };
   }
 

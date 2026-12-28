@@ -3,7 +3,6 @@ import { Meilisearch } from "meilisearch";
 
 import type {
   BookmarkVectorDocument,
-  VectorFilterQuery,
   VectorSearchOptions,
   VectorSearchResponse,
   VectorStoreClient,
@@ -14,6 +13,7 @@ import { PluginProvider } from "@karakeep/shared/plugins";
 
 import { envConfig } from "./env";
 import { BatchingDocumentQueue } from "../../lib/batchingDocumentQueue";
+import { filterToMeiliSearchFilter } from "../../lib/meilisearch";
 
 // Meilisearch document type that includes the vector field
 interface MeiliVectorDocument {
@@ -22,21 +22,6 @@ interface MeiliVectorDocument {
   _vectors: {
     default: unknown;
   };
-}
-
-function filterToMeiliSearchFilter(filter: VectorFilterQuery): string {
-  switch (filter.type) {
-    case "eq":
-      return `${filter.field} = ${JSON.stringify(filter.value)}`;
-    case "in":
-      return `${filter.field} IN [${filter.values
-        .map((v) => JSON.stringify(v))
-        .join(",")}]`;
-    default: {
-      const exhaustiveCheck: never = filter;
-      throw new Error(`Unhandled filter type: ${exhaustiveCheck}`);
-    }
-  }
 }
 
 class MeiliSearchVectorClient implements VectorStoreClient {
@@ -92,7 +77,10 @@ class MeiliSearchVectorClient implements VectorStoreClient {
         semanticRatio: 1.0, // Pure vector search
         embedder: "default",
       },
-      filter: options.filter?.map((f) => filterToMeiliSearchFilter(f)),
+      filter: [
+        `userId = ${JSON.stringify(options.userId)}`,
+        ...(options.filter ?? []).map((f) => filterToMeiliSearchFilter(f)),
+      ],
       limit: options.limit ?? 10,
       attributesToRetrieve: ["id"],
       showRankingScore: true,
@@ -113,7 +101,10 @@ class MeiliSearchVectorClient implements VectorStoreClient {
   ): Promise<VectorSearchResponse> {
     const results = await this.index.searchSimilarDocuments({
       id: options.id,
-      filter: options.filter?.map((f) => filterToMeiliSearchFilter(f)),
+      filter: [
+        `userId = ${JSON.stringify(options.userId)}`,
+        ...(options.filter ?? []).map((f) => filterToMeiliSearchFilter(f)),
+      ],
       limit: options.limit ?? 10,
       attributesToRetrieve: ["id"],
       showRankingScore: true,

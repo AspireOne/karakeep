@@ -21,9 +21,8 @@ import * as path from "node:path";
 import * as os from "os";
 import { Transform } from "stream";
 import { pipeline } from "stream/promises";
-import { dataUriToBuffer } from "data-uri-to-buffer";
-import type { MimeBuffer } from "data-uri-to-buffer";
 import { and, eq, sql } from "drizzle-orm";
+import { fileTypeFromFile } from "file-type";
 
 import type { AssetMetadata, ZCrawlLinkRequest } from "@karakeep/shared-server";
 import { db } from "@karakeep/db";
@@ -40,11 +39,9 @@ import {
   ASSET_TYPES,
   AssetPreprocessingQueue,
   EmbeddingsQueue,
-  getAssetSize,
   IMAGE_ASSET_TYPES,
   newAssetId,
   OpenAIQueue,
-  optimizeBannerImage,
   QuotaService,
   readAsset,
   saveAsset,
@@ -88,7 +85,6 @@ import { getBookmarkDetails, updateAsset } from "../workerUtils";
 import { getGlobalBrowser } from "./utils/browser";
 import {
   allowBrowserlessFallbackForRun,
-  normalizeContentType,
   redactUrlCredentials,
   shouldRetryCrawlResult,
   truncateUrl,
@@ -102,7 +98,10 @@ import {
   isDeepPathRedirectedToRoot,
   resolveMetadata,
 } from "./utils/html/metadataResolver";
-import { applyChallengePageAssessment } from "./utils/html/readerViewAssessment";
+import {
+  applyChallengePageAssessment,
+  unavailableReaderViewAssessment,
+} from "./utils/html/readerViewAssessment";
 
 const crawler: Crawler = serverConfig.sandbox.url
   ? remoteCrawler
@@ -113,7 +112,7 @@ const crawler: Crawler = serverConfig.sandbox.url
 // ---------------------------------------------------------------------------
 
 interface CrawlerRunResult {
-  status: "completed";
+  status: "completed" | "invalid";
 }
 
 export class CrawlerWorker {
@@ -171,7 +170,13 @@ export class CrawlerWorker {
             runCrawler(job, queue.opts.defaultJobArgs.numRetries),
           ),
         ),
-        onComplete: async (job: DequeuedJob<ZCrawlLinkRequest>) => {
+        onComplete: async (
+          job: DequeuedJob<ZCrawlLinkRequest>,
+          result: CrawlerRunResult,
+        ) => {
+          if (result.status !== "completed") {
+            return;
+          }
           workerStatsCounter.labels("crawler", "completed").inc();
           const jobId = job.id;
           logger.info(`[Crawler][${jobId}] Completed successfully`);
@@ -249,6 +254,7 @@ export class CrawlerWorker {
         pollIntervalMs: 1000,
         timeoutSecs: serverConfig.crawler.jobTimeoutSec,
         concurrency: serverConfig.crawler.numWorkers,
+        validator: zCrawlLinkRequestSchema,
       },
     );
 
@@ -267,7 +273,7 @@ async function runCrawler(
   const request = zCrawlLinkRequestSchema.safeParse(job.data);
   if (!request.success) {
     log.error(`Got malformed job request: ${request.error.toString()}`);
-    return { status: "completed" };
+    return { status: "invalid" };
   }
 
   const { bookmarkId, archiveFullPage, storePdf, offlineCopiesOnly } =
@@ -415,6 +421,7 @@ async function runCrawler(
         contentAssetId: oldContentAssetId,
       },
       precrawledArchiveAssetId,
+      previouslyCrawled: crawledAt !== null,
       forceStorePdf: storePdf ?? false,
       numRetriesLeft,
       allowBrowserlessFallback: allowBrowserlessFallbackForRun(job.runNumber),
@@ -424,9 +431,12 @@ async function runCrawler(
 
     await enqueuePostCrawlJobs(ctx, job);
 
-    // Do the archival as a separate last step as it has the potential for failure
+    // Do the archival as a separate last step as it has the potential for failure.
+    // Skip archiving blocked/challenge pages so we don't store a bot wall (or
+    // overwrite a good archive from an earlier crawl).
     if (
       !precrawledArchiveAssetId &&
+      !page.renderBlocked &&
       (serverConfig.crawler.fullPageArchive || archiveFullPage)
     ) {
       await storeFullPageArchive(
@@ -439,7 +449,7 @@ async function runCrawler(
   }
 
   // Record the latency from bookmark creation to crawl completion.
-  // Only for first-time, high-priority crawls (excludes recrawls and imports).
+  // Only for first-time, high-priority crawls (excludes recrawls, imports and feeds).
   if (crawledAt === null && job.priority === 0) {
     const latencySeconds = (Date.now() - createdAt.getTime()) / 1000;
     bookmarkCrawlLatencyHistogram.observe(latencySeconds);
@@ -680,6 +690,7 @@ interface CrawlAndParseUrlArgs {
     contentAssetId: string | undefined;
   };
   precrawledArchiveAssetId: string | undefined;
+  previouslyCrawled: boolean;
   forceStorePdf: boolean;
   numRetriesLeft: number;
   allowBrowserlessFallback: boolean;
@@ -697,11 +708,12 @@ const crawlAndParseUrl = traced(
   async (
     ctx: CrawlContext,
     args: CrawlAndParseUrlArgs,
-  ): Promise<{ htmlContent: string; url: string }> => {
+  ): Promise<{ htmlContent: string; url: string; renderBlocked: boolean }> => {
     const { userId, jobId, bookmarkId, abortSignal, runProxy, log } = ctx;
     const {
       oldAssets,
       precrawledArchiveAssetId,
+      previouslyCrawled,
       forceStorePdf,
       numRetriesLeft,
       allowBrowserlessFallback,
@@ -734,10 +746,13 @@ const crawlAndParseUrl = traced(
       allowBrowserlessFallback,
       cloudflareChallengeHint,
     });
+    // Release the local reference; `result.htmlContent` holds it only until
+    // the challenge-page check finishes below.
+    precrawledHtml = undefined;
     abortSignal.throwIfAborted();
 
+    let htmlContent: string = result.htmlContent;
     const {
-      htmlContent,
       screenshot,
       pdf,
       statusCode,
@@ -806,6 +821,7 @@ const crawlAndParseUrl = traced(
     const {
       metadata: renderMeta,
       readableContent: parsedReadableContent,
+      contentProvidedByAdapter,
       readerViewAssessment,
     } = parsed;
 
@@ -817,15 +833,28 @@ const crawlAndParseUrl = traced(
 
     // On the last retry attempt the crawl proceeds despite a blocked status
     // code, and some bot walls serve their challenge page with a 200; in
-    // both cases don't let that page's metadata override clean values from
-    // the preflight probe.
-    const renderIsChallengePage = isLikelyChallengePage({
-      title: renderMeta.title,
-      htmlContent,
-    });
+    // both cases discard browser captures (screenshot, PDF, full-page archive)
+    // and avoid clearing existing metadata. When no site adapter supplied real
+    // content via API, also discard the challenge page's metadata and text.
+    const renderIsChallengePage =
+      isLikelyChallengePage({
+        title: renderMeta.title,
+        htmlContent,
+      }) ||
+      isLikelyChallengePage({
+        title: extractHtmlTitle(htmlContent),
+      });
+    // Precrawled archives are never re-archived by monolith after crawl, so
+    // drop the (potentially multi-tens-of-MB) HTML string before asset uploads
+    // and DB writes run.
+    if (precrawledArchiveAssetId) {
+      htmlContent = "";
+      result.htmlContent = "";
+    }
     const renderBlocked =
       shouldRetryCrawlResult(statusCode, cloudflareChallenge) ||
       renderIsChallengePage;
+    const discardBlockedContent = renderBlocked && !contentProvidedByAdapter;
     const renderRedirectedToRoot = isDeepPathRedirectedToRoot(
       ctx.url,
       browserUrl,
@@ -833,9 +862,17 @@ const crawlAndParseUrl = traced(
     addLogFields<"crawlerWorker.run">({
       "crawler.render_blocked": renderBlocked,
     });
-    if (renderBlocked && probeMetadata) {
+    if (renderBlocked && contentProvidedByAdapter) {
       log.info(
-        `The rendered page looks blocked (status ${statusCode}); preferring preflight probe metadata.`,
+        `The rendered page looks blocked (status ${statusCode}), but a site adapter provided content; keeping adapter content and discarding blocked browser captures.`,
+      );
+    } else if (discardBlockedContent && probeMetadata) {
+      log.info(
+        `The rendered page looks blocked (status ${statusCode}); using preflight probe metadata and discarding blocked render content.`,
+      );
+    } else if (discardBlockedContent) {
+      log.info(
+        `The rendered page looks blocked (status ${statusCode}) with no clean probe metadata; discarding blocked render metadata and content.`,
       );
     } else if (renderRedirectedToRoot && probeMetadata) {
       log.info(
@@ -846,11 +883,11 @@ const crawlAndParseUrl = traced(
       renderMeta,
       probeMetadata,
       renderBlocked || renderRedirectedToRoot,
+      { discardRender: discardBlockedContent },
     );
-    const finalReaderViewAssessment = applyChallengePageAssessment(
-      readerViewAssessment,
-      renderIsChallengePage,
-    );
+    const finalReaderViewAssessment = discardBlockedContent
+      ? applyChallengePageAssessment(unavailableReaderViewAssessment(), true)
+      : readerViewAssessment;
 
     const parseDate = (date: string | null | undefined) => {
       if (!date) {
@@ -860,36 +897,58 @@ const crawlAndParseUrl = traced(
       return isNaN(parsed.getTime()) ? null : parsed;
     };
 
+    const imageUrl = meta.image?.startsWith("data:") ? null : meta.image;
+    const datePublished = parseDate(meta.datePublished);
+    const dateModified = parseDate(meta.dateModified);
+
     // Phase 1: Write metadata immediately for fast user feedback.
     // Content and asset storage happen later and can be slow (banner
     // image download, screenshot/pdf upload, etc.).
+    // On a blocked render, only write non-null fields so we never clobber
+    // existing/imported metadata with nulls or challenge copy.
     await db
       .update(bookmarkLinks)
-      .set({
-        title: meta.title,
-        description: meta.description,
-        // Don't store data URIs as they're not valid URLs and are usually quite large
-        imageUrl: meta.image?.startsWith("data:") ? null : meta.image,
-        favicon: meta.logo,
-        crawlStatusCode: statusCode,
-        author: meta.author,
-        publisher: meta.publisher,
-        datePublished: parseDate(meta.datePublished),
-        dateModified: parseDate(meta.dateModified),
-      })
+      .set(
+        renderBlocked
+          ? {
+              ...(meta.title ? { title: meta.title } : {}),
+              ...(meta.description ? { description: meta.description } : {}),
+              ...(imageUrl ? { imageUrl } : {}),
+              ...(meta.logo ? { favicon: meta.logo } : {}),
+              crawlStatusCode: statusCode,
+              ...(meta.author ? { author: meta.author } : {}),
+              ...(meta.publisher ? { publisher: meta.publisher } : {}),
+              ...(datePublished ? { datePublished } : {}),
+              ...(dateModified ? { dateModified } : {}),
+            }
+          : {
+              title: meta.title,
+              description: meta.description,
+              // Don't store data URIs as they're not valid URLs and are usually quite large
+              imageUrl,
+              favicon: meta.logo,
+              crawlStatusCode: statusCode,
+              author: meta.author,
+              publisher: meta.publisher,
+              datePublished,
+              dateModified,
+            },
+      )
       .where(eq(bookmarkLinks.id, bookmarkId));
 
-    let readableContent = parsedReadableContent;
+    let readableContent = discardBlockedContent ? null : parsedReadableContent;
 
     const [screenshotAssetInfo, pdfAssetInfo, htmlContentAssetInfo, banner] =
       await raceWith(
         Promise.all([
           screenshotStored,
           pdfStored,
-          deleteUnlessCommitted(
-            storeHtmlContent(ctx, readableContent?.content),
-            (html) => (html.result === "stored" ? html.assetId : undefined),
-          ),
+          discardBlockedContent
+            ? Promise.resolve({ result: "store_inline" as const })
+            : deleteUnlessCommitted(
+                storeHtmlContent(ctx, readableContent?.content),
+                (html) => (html.result === "stored" ? html.assetId : undefined),
+              ),
           meta.image && serverConfig.crawler.downloadBannerImage
             ? deleteUnlessCommitted(
                 downloadAndStoreBanner(ctx, meta.image),
@@ -920,79 +979,121 @@ const crawlAndParseUrl = traced(
         : null;
     readableContent = null;
     await db.transaction((txn) => {
-      txn
-        .update(bookmarkLinks)
-        .set({
-          crawledAt: new Date(),
-          htmlContent: inlineHtmlContent,
-          contentAssetId:
-            htmlContentAssetInfo.result === "stored"
-              ? htmlContentAssetInfo.assetId
-              : null,
-          readerViewStatus: finalReaderViewAssessment?.status ?? null,
-          readerViewScore: finalReaderViewAssessment?.score ?? null,
-          readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
-          readerViewClassifierVersion:
-            finalReaderViewAssessment?.classifierVersion ?? null,
-        })
-        .where(eq(bookmarkLinks.id, bookmarkId))
-        .run();
+      if (
+        discardBlockedContent ||
+        htmlContentAssetInfo.result === "over_quota"
+      ) {
+        // On a recrawl that hits a block wall with no adapter content, or whose
+        // content doesn't fit in the user's storage quota, keep previously
+        // extracted content/reader-view intact; on a first-time crawl, record
+        // the reader assessment without any content.
+        txn
+          .update(bookmarkLinks)
+          .set(
+            previouslyCrawled
+              ? { crawledAt: new Date() }
+              : {
+                  crawledAt: new Date(),
+                  htmlContent: null,
+                  contentAssetId: null,
+                  readerViewStatus: finalReaderViewAssessment?.status ?? null,
+                  readerViewScore: finalReaderViewAssessment?.score ?? null,
+                  readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
+                  readerViewClassifierVersion:
+                    finalReaderViewAssessment?.classifierVersion ?? null,
+                },
+          )
+          .where(eq(bookmarkLinks.id, bookmarkId))
+          .run();
+      } else {
+        txn
+          .update(bookmarkLinks)
+          .set({
+            crawledAt: new Date(),
+            htmlContent: inlineHtmlContent,
+            contentAssetId:
+              htmlContentAssetInfo.result === "stored"
+                ? htmlContentAssetInfo.assetId
+                : null,
+            readerViewStatus: finalReaderViewAssessment?.status ?? null,
+            readerViewScore: finalReaderViewAssessment?.score ?? null,
+            readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
+            readerViewClassifierVersion:
+              finalReaderViewAssessment?.classifierVersion ?? null,
+          })
+          .where(eq(bookmarkLinks.id, bookmarkId))
+          .run();
 
-      if (screenshotAssetInfo) {
-        updateAsset(
-          oldAssets.screenshotAssetId,
-          {
-            id: screenshotAssetInfo.assetId,
-            bookmarkId,
-            userId,
-            assetType: AssetTypes.LINK_SCREENSHOT,
-            contentType: screenshotAssetInfo.contentType,
-            size: screenshotAssetInfo.size,
-            fileName: screenshotAssetInfo.fileName,
-          },
-          txn,
-        );
-        assetIdsToDelete.push(oldAssets.screenshotAssetId);
+        if (htmlContentAssetInfo.result === "stored") {
+          updateAsset(
+            oldAssets.contentAssetId,
+            {
+              id: htmlContentAssetInfo.assetId,
+              bookmarkId,
+              userId,
+              assetType: AssetTypes.LINK_HTML_CONTENT,
+              contentType: ASSET_TYPES.TEXT_HTML,
+              size: htmlContentAssetInfo.size,
+              fileName: null,
+            },
+            txn,
+          );
+          assetIdsToDelete.push(oldAssets.contentAssetId);
+        } else if (oldAssets.contentAssetId) {
+          // Unlink the old content asset
+          txn
+            .delete(assets)
+            .where(eq(assets.id, oldAssets.contentAssetId))
+            .run();
+          assetIdsToDelete.push(oldAssets.contentAssetId);
+        }
       }
-      if (pdfAssetInfo) {
-        updateAsset(
-          oldAssets.pdfAssetId,
-          {
-            id: pdfAssetInfo.assetId,
-            bookmarkId,
-            userId,
-            assetType: AssetTypes.LINK_PDF,
-            contentType: pdfAssetInfo.contentType,
-            size: pdfAssetInfo.size,
-            fileName: pdfAssetInfo.fileName,
-          },
-          txn,
+
+      if (renderBlocked) {
+        // Discard eagerly captured blocked screenshot/pdf assets without
+        // replacing any good captures from an earlier crawl.
+        assetIdsToDelete.push(
+          screenshotAssetInfo?.assetId,
+          pdfAssetInfo?.assetId,
         );
-        assetIdsToDelete.push(oldAssets.pdfAssetId);
+      } else {
+        if (screenshotAssetInfo) {
+          updateAsset(
+            oldAssets.screenshotAssetId,
+            {
+              id: screenshotAssetInfo.assetId,
+              bookmarkId,
+              userId,
+              assetType: AssetTypes.LINK_SCREENSHOT,
+              contentType: screenshotAssetInfo.contentType,
+              size: screenshotAssetInfo.size,
+              fileName: screenshotAssetInfo.fileName,
+            },
+            txn,
+          );
+          assetIdsToDelete.push(oldAssets.screenshotAssetId);
+        }
+        if (pdfAssetInfo) {
+          updateAsset(
+            oldAssets.pdfAssetId,
+            {
+              id: pdfAssetInfo.assetId,
+              bookmarkId,
+              userId,
+              assetType: AssetTypes.LINK_PDF,
+              contentType: pdfAssetInfo.contentType,
+              size: pdfAssetInfo.size,
+              fileName: pdfAssetInfo.fileName,
+            },
+            txn,
+          );
+          assetIdsToDelete.push(oldAssets.pdfAssetId);
+        }
       }
+
       if (imageAssetInfo) {
         updateAsset(oldAssets.imageAssetId, imageAssetInfo, txn);
         assetIdsToDelete.push(oldAssets.imageAssetId);
-      }
-      if (htmlContentAssetInfo.result === "stored") {
-        updateAsset(
-          oldAssets.contentAssetId,
-          {
-            id: htmlContentAssetInfo.assetId,
-            bookmarkId,
-            userId,
-            assetType: AssetTypes.LINK_HTML_CONTENT,
-            contentType: ASSET_TYPES.TEXT_HTML,
-            size: htmlContentAssetInfo.size,
-            fileName: null,
-          },
-          txn,
-        );
-        assetIdsToDelete.push(oldAssets.contentAssetId);
-      } else if (oldAssets.contentAssetId) {
-        // Unlink the old content asset
-        txn.delete(assets).where(eq(assets.id, oldAssets.contentAssetId)).run();
-        assetIdsToDelete.push(oldAssets.contentAssetId);
       }
     });
     // Committed: keep the new assets.
@@ -1003,7 +1104,11 @@ const crawlAndParseUrl = traced(
       assetIdsToDelete.map((assetId) => silentDeleteAsset(userId, assetId)),
     );
 
-    return { htmlContent, url: browserUrl };
+    return {
+      htmlContent,
+      url: browserUrl,
+      renderBlocked,
+    };
   },
 );
 
@@ -1307,79 +1412,6 @@ function storeCapturedAsset(
 }
 
 /**
- * SingleFile / precrawled archives inline images as `data:` URIs, so the image
- * URL metascraper extracts can be a base64 blob rather than something fetchable
- * over the network. Decode it locally instead of failing on the unsupported
- * protocol.
- */
-function decodeDataUriImage(ctx: CrawlContext, url: string) {
-  const { log } = ctx;
-  const maxBytes = serverConfig.maxAssetSizeMb * 1024 * 1024;
-
-  // Guardrail 1: cap the size *before* decoding into memory. base64 encodes 3
-  // bytes per 4 chars, so a URI longer than 4/3 the limit (plus header slack)
-  // must decode past it; the exact check below handles the rest.
-  if (url.length > Math.ceil((maxBytes * 4) / 3) + 1024) {
-    log.warn(
-      `Skipping data URI image: encoded size (${url.length} chars) exceeds maximum allowed size of ${serverConfig.maxAssetSizeMb}MB`,
-    );
-    return null;
-  }
-
-  let asset: MimeBuffer;
-  try {
-    asset = dataUriToBuffer(url);
-  } catch (e) {
-    log.error(`Failed to decode data URI image: ${e}`);
-    return null;
-  }
-
-  // Guardrail 2: never trust the declared mediatype for anything but the raster
-  // image types we actually serve as banners. Rejects svg/html/etc.;
-  // saveAsset's SUPPORTED_ASSET_TYPES check is the backstop.
-  const contentType = normalizeContentType(asset.type);
-  if (!contentType || !IMAGE_ASSET_TYPES.has(contentType)) {
-    log.warn(
-      `Skipping data URI image with unsupported content type: ${contentType}`,
-    );
-    return null;
-  }
-
-  if (asset.byteLength > maxBytes) {
-    log.warn(
-      `Skipping data URI image: decoded size (${asset.byteLength} bytes) exceeds maximum allowed size of ${serverConfig.maxAssetSizeMb}MB`,
-    );
-    return null;
-  }
-
-  return { image: asset, contentType };
-}
-
-async function fetchImage(ctx: CrawlContext, url: string) {
-  const { contentType, body } = await crawler.fetchAsset(
-    ctx,
-    url,
-    "banner image",
-  );
-  const maxBytes = serverConfig.maxAssetSizeMb * 1024 * 1024;
-  // Grows in place as chunks arrive, so the banner is never held twice in memory.
-  const buffer = new ArrayBuffer(0, { maxByteLength: maxBytes });
-  const bytes = new Uint8Array(buffer);
-  for await (const chunk of body) {
-    ctx.abortSignal.throwIfAborted();
-    const offset = buffer.byteLength;
-    if (offset + chunk.length > maxBytes) {
-      throw new Error(
-        `Content length exceeds maximum allowed size: ${serverConfig.maxAssetSizeMb}MB`,
-      );
-    }
-    buffer.resize(offset + chunk.length);
-    bytes.set(Buffer.from(chunk), offset);
-  }
-  return { image: Buffer.from(buffer, 0, buffer.byteLength), contentType };
-}
-
-/**
  * Downloads the page's banner image and stores a downscaled webp version of it.
  * Banners are small, so unlike other downloads they're kept in memory instead
  * of going through a temp file.
@@ -1392,14 +1424,10 @@ const downloadAndStoreBanner = traced(
       "bookmark.domain": getBookmarkDomain(url),
     });
     try {
-      const banner = url.startsWith("data:")
-        ? decodeDataUriImage(ctx, url)
-        : await fetchImage(ctx, url);
-      if (!banner) {
+      const toStore = await crawler.fetchBanner(ctx, url);
+      if (!toStore) {
         return null;
       }
-      const toStore =
-        (await optimizeBannerImage(banner.image, banner.contentType)) ?? banner;
       // The crawl might have timed out while converting the banner.
       ctx.abortSignal.throwIfAborted();
       const assetId = await saveBufferAsset(
@@ -1429,7 +1457,7 @@ const downloadAndStoreBanner = traced(
 
 const downloadAndStoreFile = traced(
   "downloadAndStoreFile",
-  async (ctx: CrawlContext, url: string, fileType: string) => {
+  async (ctx: CrawlContext, url: string, fileType: "image" | "pdf") => {
     const { userId, abortSignal, log } = ctx;
     setSpanAttributes({
       "bookmark.url": url,
@@ -1438,11 +1466,7 @@ const downloadAndStoreFile = traced(
     });
     let assetPath: string | undefined;
     try {
-      const { contentType, body } = await crawler.fetchAsset(
-        ctx,
-        url,
-        fileType,
-      );
+      const { body } = await crawler.fetchAsset(ctx, url, fileType);
 
       const assetId = newAssetId();
       assetPath = path.join(os.tmpdir(), assetId);
@@ -1474,6 +1498,21 @@ const downloadAndStoreFile = traced(
         contentLengthEnforcer,
         fsSync.createWriteStream(assetPath),
       );
+
+      // Like the upload route, trust the bytes rather than the server's
+      // Content-Type: the asset gets parsed and rendered as the type it's
+      // stored with.
+      const contentType = (await fileTypeFromFile(assetPath))?.mime;
+      const isExpectedType =
+        fileType === "pdf"
+          ? contentType === ASSET_TYPES.APPLICATION_PDF
+          : contentType !== undefined && IMAGE_ASSET_TYPES.has(contentType);
+      if (!contentType || !isExpectedType) {
+        log.warn(
+          `The downloaded ${fileType} is actually ${contentType ?? "of an unknown type"}, not storing it`,
+        );
+        return null;
+      }
 
       // Check storage quota before saving the asset
       const { data: quotaApproved, error: quotaError } = await tryCatch(
@@ -1537,71 +1576,73 @@ const archiveWebpage = traced(
     const assetId = newAssetId();
     const assetPath = path.join(os.tmpdir(), assetId);
 
-    const res = await crawler.archivePage(ctx, html, url, assetPath);
+    try {
+      const res = await crawler.archivePage(ctx, html, url, assetPath);
 
-    if (res.failed) {
-      await tryCatch(fs.unlink(assetPath));
-      // A job timeout must still fail the job so the crawl is retried rather
-      // than reported as completed (see downloadAndStoreFile).
-      abortSignal.throwIfAborted();
-      log.error(`Failed to archive the page: ${res.shortMessage}`);
-      return null;
-    }
+      if (res.failed) {
+        // A job timeout must still fail the job so the crawl is retried rather
+        // than reported as completed (see downloadAndStoreFile).
+        abortSignal.throwIfAborted();
+        log.error(`Failed to archive the page: ${res.shortMessage}`);
+        return null;
+      }
 
-    const contentType = "text/html";
+      const contentType = "text/html";
 
-    // Get file size and check quota before saving
-    const stats = await fs.stat(assetPath);
-    const fileSize = stats.size;
+      // Get file size and check quota before saving
+      const stats = await fs.stat(assetPath);
+      const fileSize = stats.size;
 
-    // Discard oversized archives: media-rich pages can produce 1GB+
-    // monolith files that never render and only hang/crash browsers.
-    // 0 (default) disables the limit.
-    const maxArchiveSizeMb = serverConfig.crawler.fullPageArchiveMaxSizeMb;
-    if (maxArchiveSizeMb > 0 && fileSize > maxArchiveSizeMb * 1024 * 1024) {
-      log.warn(
-        `Discarding page archive of ${fileSize} bytes as it exceeds CRAWLER_FULL_PAGE_ARCHIVE_MAX_SIZE_MB=${maxArchiveSizeMb}.`,
+      // Discard oversized archives: media-rich pages can produce 1GB+
+      // monolith files that never render and only hang/crash browsers.
+      // 0 (default) disables the limit.
+      const maxArchiveSizeMb = serverConfig.crawler.fullPageArchiveMaxSizeMb;
+      if (maxArchiveSizeMb > 0 && fileSize > maxArchiveSizeMb * 1024 * 1024) {
+        log.warn(
+          `Discarding page archive of ${fileSize} bytes as it exceeds CRAWLER_FULL_PAGE_ARCHIVE_MAX_SIZE_MB=${maxArchiveSizeMb}.`,
+        );
+        return null;
+      }
+
+      const { data: quotaApproved, error: quotaError } = await tryCatch(
+        QuotaService.checkStorageQuota(db, userId, fileSize),
       );
-      await tryCatch(fs.unlink(assetPath));
-      return null;
-    }
 
-    const { data: quotaApproved, error: quotaError } = await tryCatch(
-      QuotaService.checkStorageQuota(db, userId, fileSize),
-    );
+      if (quotaError) {
+        log.warn(
+          `Skipping page archive storage due to quota exceeded: ${quotaError.message}`,
+        );
+        return null;
+      }
 
-    if (quotaError) {
-      log.warn(
-        `Skipping page archive storage due to quota exceeded: ${quotaError.message}`,
-      );
-      await tryCatch(fs.unlink(assetPath));
-      return null;
-    }
+      await saveAssetFromFile({
+        userId,
+        assetId,
+        assetPath,
+        metadata: {
+          contentType,
+        },
+        quotaApproved,
+      });
 
-    await saveAssetFromFile({
-      userId,
-      assetId,
-      assetPath,
-      metadata: {
+      log.info(`Done archiving the page as assetId: ${assetId}`);
+
+      return {
+        assetId,
         contentType,
-      },
-      quotaApproved,
-    });
-
-    log.info(`Done archiving the page as assetId: ${assetId}`);
-
-    return {
-      assetId,
-      contentType,
-      size: await getAssetSize({ userId, assetId }),
-    };
+        size: fileSize,
+      };
+    } finally {
+      await tryCatch(fs.unlink(assetPath));
+    }
   },
 );
 
 type StoreHtmlResult =
   | { result: "stored"; assetId: string; size: number }
   | { result: "store_inline" }
-  | { result: "not_stored" };
+  | { result: "not_stored" }
+  | { result: "over_quota" };
 
 const storeHtmlContent = traced(
   "storeHtmlContent",
@@ -1636,7 +1677,7 @@ const storeHtmlContent = traced(
       { contentType: ASSET_TYPES.TEXT_HTML, fileName: null },
     );
     if (!assetId) {
-      return { result: "not_stored" };
+      return { result: "over_quota" };
     }
     return { result: "stored", assetId, size: contentSize };
   },

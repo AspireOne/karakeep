@@ -7,6 +7,12 @@ const withBundleAnalyzer = bundleAnalyzer({
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: "standalone",
+  // Every <Image> in the web app is already unoptimized; disabling Next's image
+  // optimizer ensures next-server never loads sharp/libvips, whose prebuilt
+  // Linux x64 binaries require x86-64-v2 (SSE4.2) and trap with SIGILL on older CPUs.
+  images: {
+    unoptimized: true,
+  },
   // tiktoken loads its WASM file relative to its own directory.
   serverExternalPackages: ["tiktoken"],
   turbopack: {
@@ -52,6 +58,29 @@ const nextConfig = {
           },
         ],
       },
+      {
+        source: "/mcp/server-card",
+        headers: [
+          { key: "Access-Control-Allow-Origin", value: "*" },
+          { key: "Access-Control-Allow-Methods", value: "GET" },
+          {
+            key: "Access-Control-Allow-Headers",
+            value: "Content-Type, If-None-Match",
+          },
+        ],
+      },
+      // Point agents that are given the server's address to its API and to how
+      // they get access. "/" redirects to the sign-in page when signed out.
+      ...["/", "/signin"].map((source) => ({
+        source,
+        headers: [
+          {
+            key: "Link",
+            value:
+              '</.well-known/api-catalog>; rel="api-catalog", </auth.md>; rel="describedby"; type="text/markdown"',
+          },
+        ],
+      })),
     ];
   },
 
@@ -63,6 +92,9 @@ const nextConfig = {
   allowedDevOrigins: process.env.ALLOWED_DEV_ORIGINS?.split(","),
 
   agentRules: false,
+  experimental: {
+    agentUpgrade: false,
+  },
 };
 
 export default withBundleAnalyzer(nextConfig);

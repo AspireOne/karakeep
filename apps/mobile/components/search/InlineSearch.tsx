@@ -3,10 +3,8 @@ import type { TextInputInstance } from "react-native";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import BookmarkSearchResults from "@/components/search/BookmarkSearchResults";
-import {
-  SearchModeSelector,
-  SEARCH_MODE_PLACEHOLDER_KEYS,
-} from "@/components/search/SearchModeSelector";
+import { SearchControls } from "@/components/search/SearchControls";
+import { SEARCH_MODE_PLACEHOLDER_KEYS } from "@/components/search/SearchModeSelector";
 import { useBookmarkSearchState } from "@/lib/useBookmarkSearchState";
 import { TailwindResolver } from "@/components/TailwindResolver";
 import { SearchInput } from "@/components/ui/SearchInput";
@@ -40,6 +38,16 @@ export default function InlineSearch({
     inputRef.current?.blur();
   };
 
+  const handleFilterSelect = (query: string) => {
+    setSearch(query);
+    if (!query.endsWith(" ")) {
+      // The filter still needs a value.
+      inputRef.current?.focus();
+    } else if (!isInputFocused) {
+      state.commitTerm(query);
+    }
+  };
+
   return (
     <View className="flex-1 bg-background">
       <View
@@ -52,7 +60,10 @@ export default function InlineSearch({
             placeholder={t(SEARCH_MODE_PLACEHOLDER_KEYS[state.searchMode])}
             value={search}
             onChangeText={setSearch}
-            onFocus={() => setIsInputFocused(true)}
+            onFocus={() => {
+              setIsInputFocused(true);
+              state.warmSearch();
+            }}
             onBlur={() => {
               setIsInputFocused(false);
               state.commitTerm(search);
@@ -78,9 +89,10 @@ export default function InlineSearch({
           />
         </Pressable>
       </View>
-      <SearchModeSelector
-        value={state.searchMode}
-        onValueChange={state.setSearchMode}
+      <SearchControls
+        search={search}
+        onSearchChange={handleFilterSelect}
+        state={state}
       />
       <BookmarkSearchResults
         rawSearch={search}

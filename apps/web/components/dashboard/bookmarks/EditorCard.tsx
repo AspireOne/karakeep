@@ -19,7 +19,7 @@ import { useTranslation } from "@/lib/i18n/client";
 import {
   useBookmarkLayout,
   useBookmarkLayoutSwitch,
-} from "@/lib/userLocalSettings/bookmarksLayout";
+} from "@/lib/userLocalSettings/UserLocalSettingsProvider";
 import { cn, getOS } from "@/lib/utils";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
@@ -152,7 +152,7 @@ export default function EditorCard({
     });
   };
   const cardHeight = useBookmarkLayoutSwitch({
-    grid: "h-96",
+    grid: "h-96 sm:h-[calc(clamp(7rem,50cqw,14rem)+8.25rem)]",
     masonry: "h-48",
     list: undefined,
     compact: undefined,

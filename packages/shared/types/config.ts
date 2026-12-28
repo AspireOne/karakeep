@@ -30,6 +30,7 @@ export const zClientConfigSchema = z.object({
   }),
   search: z.object({
     semanticSearchEnabled: z.boolean(),
+    warmOnFocus: z.boolean(),
   }),
   stripe: z.object({
     isConfigured: z.boolean(),
@@ -46,6 +47,9 @@ export const zClientConfigSchema = z.object({
     privacyPolicyUrl: z.string().optional(),
   }),
   problemReports: z.object({
+    enabled: z.boolean(),
+  }),
+  referrals: z.object({
     enabled: z.boolean(),
   }),
   serverVersion: z.string().optional(),

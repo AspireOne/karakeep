@@ -26,9 +26,13 @@ import { useClientConfig } from "@/lib/clientConfig";
 import { useDoBookmarkSearch } from "@/lib/hooks/bookmark-search";
 import { useTranslation } from "@/lib/i18n/client";
 import { cn } from "@/lib/utils";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Hash, Rss, Search, X } from "lucide-react";
 
 import { useSearchHistory } from "@karakeep/shared-react/hooks/search-history";
+import { useTRPC } from "@karakeep/shared-react/trpc";
 import { parseSearchQuery } from "@karakeep/shared/searchQueryParser";
+import type { ZBookmarkSearchScope } from "@karakeep/shared/types/bookmarks";
 
 import { EditListModal } from "../lists/EditListModal";
 import QueryExplainerTooltip from "./QueryExplainerTooltip";
@@ -40,6 +44,93 @@ const SEARCH_PLACEHOLDERS = {
   hybrid: "search.hybrid_placeholder",
   semantic: "search.semantic_placeholder",
 } as const;
+
+function useSearchScopeDetails(
+  scope: ZBookmarkSearchScope | undefined,
+  canSaveQuery: boolean,
+) {
+  const { t } = useTranslation();
+  const api = useTRPC();
+  const { data: lists } = useQuery(
+    api.lists.list.queryOptions(undefined, { enabled: scope?.type === "list" }),
+  );
+  const { data: tag } = useQuery(
+    api.tags.get.queryOptions(
+      scope?.type === "tag" ? { tagId: scope.id } : skipToken,
+    ),
+  );
+  // Relevance puts exact case-insensitive matches first. Two results are
+  // enough to detect a collision without fetching the user's entire tag list.
+  const { data: matches } = useQuery(
+    api.tags.list.queryOptions(
+      canSaveQuery && tag
+        ? { nameContains: tag.name, sortBy: "relevance", limit: 2 }
+        : skipToken,
+    ),
+  );
+  const { data: feeds } = useQuery(
+    api.feeds.list.queryOptions(undefined, { enabled: scope?.type === "feed" }),
+  );
+
+  // Smart lists refer to collections by name, so only offer Save when
+  // the query language can represent this collection unambiguously.
+  switch (scope?.type) {
+    case "favourites":
+      return { name: t("lists.favourites"), icon: "⭐️", qualifier: "is:fav" };
+    case "archive":
+      return {
+        name: t("common.archive"),
+        icon: "🗄️",
+        qualifier: "is:archived",
+      };
+    case "feed": {
+      const feed = feeds?.feeds.find((f) => f.id === scope.id);
+      const unique =
+        feed &&
+        !feeds?.feeds.some((f) => f.id !== feed.id && f.name === feed.name);
+      return {
+        name: feed?.name ?? "…",
+        icon: <Rss className="size-3.5 shrink-0" />,
+        qualifier:
+          unique && !feed.name.includes('"')
+            ? `feed:"${feed.name}"`
+            : undefined,
+      };
+    }
+    case "tag": {
+      const unique =
+        tag &&
+        matches?.tags[0]?.id === tag.id &&
+        matches.tags[1]?.name.toLowerCase() !== tag.name.toLowerCase();
+      return {
+        name: tag?.name ?? "…",
+        icon: <Hash className="size-3.5 shrink-0" />,
+        qualifier:
+          unique && !tag.name.includes('"') ? `tag:"${tag.name}"` : undefined,
+      };
+    }
+    case "list": {
+      const list = lists?.lists.find((l) => l.id === scope.id);
+      const unique =
+        list?.userRole === "owner" &&
+        !lists?.lists.some(
+          (l) =>
+            l.id !== list.id && l.userRole === "owner" && l.name === list.name,
+        );
+      return {
+        name: list?.name ?? "…",
+        icon: list?.icon ?? "📁",
+        shared: list?.hasCollaborators,
+        qualifier:
+          unique && !list.name.includes('"')
+            ? `list:"${list.name}"`
+            : undefined,
+      };
+    }
+    case undefined:
+      return {};
+  }
+}
 
 function useFocusSearchOnKeyPress(
   inputRef: React.RefObject<HTMLInputElement | null>,
@@ -79,14 +170,19 @@ const SearchInput = React.forwardRef<
   React.HTMLAttributes<HTMLInputElement> & { loading?: boolean }
 >(({ className, onKeyDown, ...props }, ref) => {
   const { t } = useTranslation();
-  const { semanticSearchEnabled } = useClientConfig().search;
+  const api = useTRPC();
+  const queryClient = useQueryClient();
+  const { semanticSearchEnabled, warmOnFocus } = useClientConfig().search;
   const {
+    scope,
+    removeScope,
     debounceSearch,
     searchQuery,
     doSearch,
     setSearchMode,
     searchMode,
     isInSearchPage,
+    isNavigating,
   } = useDoBookmarkSearch();
   const { addTerm, history } = useSearchHistory({
     getItem: (k: string) => localStorage.getItem(k),
@@ -101,10 +197,13 @@ const SearchInput = React.forwardRef<
   const inputRef = useRef<HTMLInputElement>(null);
   const isHistorySelected = useRef(false);
   const isComposing = useRef(false);
+  // What was typed, until the URL catches up with it and no search is in flight
+  const pendingQuery = useRef<string | null>(null);
 
   const handleValueChange = useCallback(
     (newValue: string) => {
       setValue(newValue);
+      pendingQuery.current = newValue;
       // Only trigger debounced search if not in IME composition mode
       if (!isComposing.current) {
         debounceSearch(newValue);
@@ -132,6 +231,16 @@ const SearchInput = React.forwardRef<
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       // Let callers handle the event first, then apply our Home/End fix.
       onKeyDown?.(e);
+      if (
+        scope &&
+        e.key === "Backspace" &&
+        !value &&
+        !isComposing.current &&
+        !e.repeat
+      ) {
+        e.preventDefault();
+        removeScope(value);
+      }
       // cmdk's root handler prevents the default for Home/End to move the
       // list selection. The search box is a text field, so let the browser
       // move the caret (and handle shift-selection) instead.
@@ -139,7 +248,7 @@ const SearchInput = React.forwardRef<
         e.stopPropagation();
       }
     },
-    [onKeyDown],
+    [onKeyDown, scope, value, removeScope],
   );
 
   const {
@@ -162,6 +271,7 @@ const SearchInput = React.forwardRef<
     (term: string) => {
       isHistorySelected.current = true;
       setValue(term);
+      pendingQuery.current = term;
       doSearch(term);
       addTerm(term);
       setIsPopoverOpen(false);
@@ -173,15 +283,43 @@ const SearchInput = React.forwardRef<
   useFocusSearchOnKeyPress(inputRef, value, setValue, setIsPopoverOpen);
   useImperativeHandle(ref, () => inputRef.current!);
 
+  // Show the query from the URL, unless there's newer text in the input. The URL
+  // lags behind typing, so following it then would drop characters.
   useEffect(() => {
     if (!isInSearchPage) {
-      setValue("");
+      return;
     }
+    if (pendingQuery.current === null) {
+      setValue(searchQuery);
+    } else if (pendingQuery.current === searchQuery && !isNavigating) {
+      pendingQuery.current = null;
+    }
+  }, [isInSearchPage, searchQuery, isNavigating]);
+
+  // Clear the input when leaving the search page
+  useEffect(() => {
+    if (!isInSearchPage) {
+      return;
+    }
+    return () => {
+      pendingQuery.current = null;
+      setValue("");
+    };
   }, [isInSearchPage]);
 
   const handleFocus = useCallback(() => {
     setIsPopoverOpen(true);
-  }, []);
+    if (warmOnFocus) {
+      // Fire an empty search so the search backend is warm by the time the
+      // user types. The result isn't used, so drop it once it arrives.
+      void queryClient.prefetchQuery(
+        api.bookmarks.searchBookmarks.queryOptions(
+          { text: "", searchMode: "fts", limit: 1 },
+          { gcTime: 0, retry: false },
+        ),
+      );
+    }
+  }, [warmOnFocus, queryClient, api]);
 
   const handleBlur = useCallback(() => {
     // Only add to history if it wasn't a history selection
@@ -198,20 +336,45 @@ const SearchInput = React.forwardRef<
   // searched: the two diverge while typing, and when navigating away from the
   // search page the input is cleared but the last search query is kept around.
   const parsedValue = useMemo(() => parseSearchQuery(value), [value]);
-  const canSaveSearch =
+  const canSaveQuery =
     parsedValue.result === "full" && parsedValue.text.length === 0;
+  const { name, icon, shared, qualifier } = useSearchScopeDetails(
+    scope,
+    canSaveQuery,
+  );
+  const canSaveSearch = canSaveQuery && (!scope || !!qualifier);
+  const excludeArchived =
+    scope && "includeArchived" in scope && scope.includeArchived === false;
+  const scopedLabel =
+    scope &&
+    (shared
+      ? t("search.in_shared_list", { name })
+      : t("search.in_collection", { name }));
 
   return (
-    <div className={cn("relative flex-1", className)}>
+    <div
+      className={cn(
+        "group relative min-w-0 flex-1",
+        scope && "peer",
+        className,
+      )}
+    >
       <EditListModal
         open={newNestedListModalOpen}
         setOpen={setNewNestedListModalOpen}
         prefill={{
           type: "smart",
-          query: value,
+          query: qualifier
+            ? `${qualifier} ${excludeArchived ? "-is:archived " : ""}(${value.trim()})`
+            : value,
         }}
       />
-      <div className="absolute inset-y-0 right-1.5 z-50 flex items-center gap-1">
+      <div
+        className={cn(
+          "absolute inset-y-0 right-1.5 z-50 flex items-center gap-1",
+          scope && "max-md:hidden max-md:group-focus-within:flex",
+        )}
+      >
         {canSaveSearch ? (
           <Button
             onClick={() => setNewNestedListModalOpen(true)}
@@ -232,6 +395,7 @@ const SearchInput = React.forwardRef<
           >
             <QueryExplainerTooltip
               parsedSearchQuery={parsedValue}
+              header={scopedLabel}
               className="text-muted-foreground"
             />
           </Link>
@@ -245,7 +409,10 @@ const SearchInput = React.forwardRef<
       </div>
       <Command
         shouldFilter={false}
-        className="relative rounded-md bg-transparent"
+        className={cn(
+          "relative rounded-md bg-transparent",
+          scope && "max-md:[&_[cmdk-input-wrapper]]:px-1.5",
+        )}
         onKeyDown={handleCommandKeyDown}
       >
         <Popover open={isPopoverVisible}>
@@ -253,7 +420,41 @@ const SearchInput = React.forwardRef<
             <div className="relative">
               <CommandInput
                 ref={inputRef}
-                placeholder={t(SEARCH_PLACEHOLDERS[searchMode])}
+                leading={
+                  scope && (
+                    <>
+                      <Search className="hidden size-4 shrink-0 opacity-50 lg:block" />
+                      <button
+                        type="button"
+                        title={`${scopedLabel} · ${t("search.search_all")}`}
+                        aria-label={t("search.search_all")}
+                        className={cn(
+                          "flex h-7 min-w-12 max-w-[52%] shrink-0 items-center gap-1 rounded-md bg-foreground/10 px-2 text-xs font-medium text-foreground hover:bg-foreground/20 lg:max-w-[42%]",
+                          (canSaveSearch || semanticSearchEnabled) &&
+                            "max-lg:max-w-[32%]",
+                        )}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        onClick={() => {
+                          removeScope(value);
+                          inputRef.current?.focus();
+                        }}
+                      >
+                        {icon}
+                        <span className="hidden truncate group-focus-within:block md:block">
+                          {name}
+                        </span>
+                        <X className="size-3.5 shrink-0" />
+                      </button>
+                    </>
+                  )
+                }
+                aria-label={scopedLabel}
+                placeholder={
+                  scope
+                    ? t("search.short_placeholder")
+                    : t(SEARCH_PLACEHOLDERS[searchMode])
+                }
                 value={value}
                 onValueChange={handleValueChange}
                 onCompositionStart={handleCompositionStart}
@@ -261,10 +462,11 @@ const SearchInput = React.forwardRef<
                 onFocus={handleFocus}
                 onBlur={handleBlur}
                 className={cn(
-                  "h-10",
+                  "h-10 min-w-0",
                   semanticSearchEnabled ? "pr-20 sm:pr-36" : "pr-10",
                   canSaveSearch &&
                     (semanticSearchEnabled ? "pr-32 sm:pr-48" : "pr-24"),
+                  scope && "max-md:group-[:not(:focus-within)]:pr-0",
                   className,
                 )}
                 {...props}

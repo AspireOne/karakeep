@@ -71,18 +71,6 @@ export function normalizeTextLength(text: string): number {
 }
 
 /**
- * Check if element is visible (not hidden by CSS display:none).
- * Uses bounding rect - hidden elements have 0 dimensions.
- * We use this instead of offsetParent because dialogs use position:fixed,
- * which makes offsetParent null even for visible elements.
- */
-export function isElementVisible(element: HTMLElement | null): boolean {
-  if (!element) return false;
-  const rect = element.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}
-
-/**
  * Finds the nearest scrollable ancestor of an element.
  * Handles both standard overflow-based scrolling, Radix ScrollArea components,
  * and window-level scrolling (falls back to document.documentElement).
@@ -138,10 +126,15 @@ export function getReadingPosition(
       : scrollParent.clientHeight,
   };
 
+  // scrollIntoView stops short of anything the scroll padding makes room for,
+  // so start from the same line. It's "auto" when unset.
+  const scrollPadding =
+    parseFloat(getComputedStyle(scrollParent).scrollPaddingTop) || 0;
+
   // For window-level scrolling, viewport top is 0; for container scrolling, use container's top
-  const viewportTop = isWindowScroll
-    ? 0
-    : scrollParent.getBoundingClientRect().top;
+  const viewportTop =
+    (isWindowScroll ? 0 : scrollParent.getBoundingClientRect().top) +
+    scrollPadding;
 
   return getReadingPositionWithViewport(container, viewportTop, scrollInfo);
 }

@@ -2,7 +2,6 @@ import { TRPCError } from "@trpc/server";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 
-import { db as DONT_USE_DB } from "@karakeep/db";
 import {
   ruleEngineActionsTable,
   ruleEngineRulesTable,
@@ -18,19 +17,19 @@ import {
 
 import { AuthedContext } from "..";
 
-function dummy_fetchRule(ctx: AuthedContext, id: string) {
-  return DONT_USE_DB.query.ruleEngineRulesTable.findFirst({
+function fetchRule(db: AuthedContext["db"], userId: string, id: string) {
+  return db.query.ruleEngineRulesTable.findFirst({
     where: and(
       eq(ruleEngineRulesTable.id, id),
-      eq(ruleEngineRulesTable.userId, ctx.user.id),
+      eq(ruleEngineRulesTable.userId, userId),
     ),
     with: {
-      actions: true, // Assuming actions are related; adjust if needed
+      actions: true,
     },
   });
 }
 
-type FetchedRuleType = NonNullable<Awaited<ReturnType<typeof dummy_fetchRule>>>;
+type FetchedRuleType = NonNullable<Awaited<ReturnType<typeof fetchRule>>>;
 
 export class RuleEngineRuleModel {
   protected constructor(
@@ -62,15 +61,7 @@ export class RuleEngineRuleModel {
     ctx: AuthedContext,
     id: string,
   ): Promise<RuleEngineRuleModel> {
-    const ruleData = await ctx.db.query.ruleEngineRulesTable.findFirst({
-      where: and(
-        eq(ruleEngineRulesTable.id, id),
-        eq(ruleEngineRulesTable.userId, ctx.user.id),
-      ),
-      with: {
-        actions: true, // Assuming actions are related; adjust if needed
-      },
-    });
+    const ruleData = await fetchRule(ctx.db, ctx.user.id, id);
 
     if (!ruleData) {
       throw new TRPCError({
@@ -158,9 +149,10 @@ export class RuleEngineRuleModel {
             eq(ruleEngineRulesTable.userId, this.ctx.user.id),
           ),
         )
-        .run();
+        .returning({ id: ruleEngineRulesTable.id })
+        .all();
 
-      if (result.changes === 0) {
+      if (result.length === 0) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Rule not found" });
       }
 
@@ -201,9 +193,10 @@ export class RuleEngineRuleModel {
           eq(ruleEngineRulesTable.id, this.rule.id),
           eq(ruleEngineRulesTable.userId, this.ctx.user.id),
         ),
-      );
+      )
+      .returning({ id: ruleEngineRulesTable.id });
 
-    if (result.changes === 0) {
+    if (result.length === 0) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Rule not found" });
     }
   }
